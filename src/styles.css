@@ -1660,6 +1660,11 @@ td {
     color: #456dd0;
 }
 
+.status.review {
+    background: var(--purple-soft);
+    color: var(--purple);
+}
+
 .status.done {
     background: var(--green-soft);
     color: #16855f;
