@@ -65,7 +65,7 @@ const normalizeOrder = (o) => ({
     orderedBy: o.orderedBy ?? o.ordered_by_name ?? o.ordered_by ?? o.referring_doctor ?? o.practitioner_name ?? '',
     orderedById: o.orderedById ?? o.ordered_by_id ?? o.doctor_id ?? '',
     orderDateTime: o.orderDateTime ?? o.order_datetime ?? o.order_date ?? o.creation ?? '',
-    procedure: o.procedure ?? o.procedure_name ?? o.service_name ?? 'Upper GI Endoscopy',
+    procedure: o.procedure ?? o.procedure_name ?? o.service_name ?? 'UGI Endoscopy',
     status: o.status ?? o.order_status ?? 'Pending',
     indication: o.indication ?? o.reason ?? ''
 });
