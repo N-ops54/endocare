@@ -2,8 +2,12 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 
-dotenv.config();
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.join(__dirname, '..', '.env') });
 
 const app = express();
 
@@ -315,6 +319,16 @@ app.get('/api/patients/:id', async (req, res) => {
         });
     }
 });
+
+// --------------------------------------------------
+// 9b. SERVE BUILT FRONTEND (production: run `npm run build` first)
+// --------------------------------------------------
+
+const distDir = path.join(__dirname, '..', 'dist');
+if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get(/^(?!\/api).*/, (req, res) => res.sendFile(path.join(distDir, 'index.html')));
+}
 
 // --------------------------------------------------
 // 10. SERVER START
