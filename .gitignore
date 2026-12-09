@@ -8,3 +8,6 @@ dist/
 .DS_Store
 .vscode/
 coverage/
+endoscopy_orders_api_v2.py
+endoscopy_query.txt
+README.txt
