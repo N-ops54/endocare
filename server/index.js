@@ -2,17 +2,21 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
+
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
+import { pool } from './config/db.js';
+import { ensureDevelopmentRecords } from './config/dev-setup.js';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-dotenv.config({ path: path.join(__dirname, '..', '.env') });
+
+dotenv.config({
+    path: path.join(__dirname, '..', '.env')
+});
 
 const app = express();
-
-app.use(cors());
-app.use(express.json({ limit: '12mb' }));
 
 // --------------------------------------------------
 // 1. DEMO DATA
@@ -46,14 +50,12 @@ const demoOrders = [
 // 2. CONFIGURATION
 // --------------------------------------------------
 
-const configured = () => {
-    return Boolean(
-        process.env.METAFLO_BASE_URL &&
-        process.env.METAFLO_API_KEY &&
-        process.env.METAFLO_API_SECRET &&
-        !process.env.METAFLO_BASE_URL.includes('YOUR-AMRITA')
-    );
-};
+const configured = () => Boolean(
+    process.env.METAFLO_BASE_URL &&
+    process.env.METAFLO_API_KEY &&
+    process.env.METAFLO_API_SECRET &&
+    !process.env.METAFLO_BASE_URL.includes('YOUR-AMRITA')
+);
 
 // --------------------------------------------------
 // 3. NORMALIZE METAFLO ORDER DATA
@@ -76,7 +78,6 @@ const normalizeOrder = (o) => ({
 
 // --------------------------------------------------
 // 4. METAFLO API REQUEST
-// Frappe token authentication
 // --------------------------------------------------
 
 async function metaflo(path) {
@@ -137,10 +138,7 @@ async function metaflo(path) {
 
 // --------------------------------------------------
 // 5. EXTRACT FRAPPE RESPONSE
-// Supports message.data, message.data.orders,
-// message.data array and other common formats.
 // --------------------------------------------------
-
 
 function extractOrders(response) {
     const candidates = [
@@ -154,11 +152,8 @@ function extractOrders(response) {
         response
     ];
 
-    const result = candidates.find(Array.isArray);
-
-    return result || [];
+    return candidates.find(Array.isArray) || [];
 }
-
 
 // --------------------------------------------------
 // 6. HEALTH CHECK
@@ -169,7 +164,9 @@ app.get('/api/health', (req, res) => {
         ok: true,
         source: configured() ? 'metaflo' : 'demo',
         metafloConfigured: configured(),
-        authentication: configured() ? 'Frappe token authentication' : 'Not configured'
+        authentication: configured()
+            ? 'Frappe token authentication'
+            : 'Not configured'
     });
 });
 
@@ -211,7 +208,6 @@ app.get('/api/orders', async (req, res) => {
         });
     }
 
-    // Demo mode
     if (!configured()) {
         return res.json({
             source: 'demo',
@@ -245,7 +241,6 @@ app.get('/api/orders', async (req, res) => {
         );
 
         const rawOrders = extractOrders(response);
-
         const orders = rawOrders.map(normalizeOrder);
 
         console.log(`MetaFLO orders received: ${orders.length}`);
@@ -331,15 +326,493 @@ if (fs.existsSync(distDir)) {
 }
 
 // --------------------------------------------------
-// 10. SERVER START
+// 10. POSTGRESQL REPORT PERSISTENCE
+// --------------------------------------------------
+
+const developmentUserId = async (client) => {
+    // First find the development account using either stable identifier.
+    // The email fallback handles databases where the user was created
+    // before his_user_id was populated.
+    let result = await client.query(
+        `SELECT id
+         FROM users
+         WHERE his_user_id = $1
+            OR email = $2
+         ORDER BY
+            CASE WHEN his_user_id = $1 THEN 0 ELSE 1 END
+         LIMIT 1`,
+        ['ENDOCARE_LOCAL_DEV', 'endocare-dev@localhost']
+    );
+
+    // Create the development user only if it does not exist.
+    if (!result.rows[0]) {
+        result = await client.query(
+            `INSERT INTO users (
+                his_user_id,
+                employee_id,
+                full_name,
+                email,
+                department_id,
+                is_active
+             )
+             VALUES (
+                'ENDOCARE_LOCAL_DEV',
+                'DEV-001',
+                'ENDOCARE Development User',
+                'endocare-dev@localhost',
+                'GASTRO',
+                TRUE
+             )
+             ON CONFLICT (his_user_id)
+             DO UPDATE SET
+                is_active = TRUE,
+                updated_at = NOW()
+             RETURNING id`
+        );
+    }
+
+    if (!result.rows[0]) {
+        throw new Error(
+            'Could not find or initialize the ENDOCARE development user. Check the users table and dev-setup.js.'
+        );
+    }
+
+    return result.rows[0].id;
+};
+
+const reportStatusFor = (draft) => {
+    if (
+        draft?.finalized ||
+        String(draft?.status || '').toLowerCase() === 'finalized'
+    ) {
+        return 'finalized';
+    }
+
+    if (draft?.status === 'marked_for_review') {
+        return 'in_review';
+    }
+
+    return 'draft';
+};
+
+const templateCodeFor = (procedure) =>
+    /colon/i.test(String(procedure || ''))
+        ? 'ENDOCARE_COLONOSCOPY'
+        : 'ENDOCARE_UGI';
+
+async function persistReport(draft) {
+    if (!draft || !draft.orderId || !draft.patientId) {
+        const error = new Error(
+            'orderId and patientId are required to save a report'
+        );
+        error.status = 400;
+        throw error;
+    }
+
+    const client = await pool.connect();
+
+    try {
+        await client.query('BEGIN');
+
+        await client.query(
+            'SELECT pg_advisory_xact_lock(hashtext($1))',
+            [String(draft.orderId)]
+        );
+
+        const userId = await developmentUserId(client);
+
+        const templateResult = await client.query(
+            `SELECT tv.id
+             FROM report_templates rt
+             JOIN template_versions tv
+               ON tv.template_id = rt.id
+             WHERE rt.template_code = $1
+               AND rt.is_active = TRUE
+               AND tv.version_number = 1
+             LIMIT 1`,
+            [templateCodeFor(draft.procedure)]
+        );
+
+        if (!templateResult.rows[0]) {
+            throw new Error(
+                'Report template metadata is not initialized'
+            );
+        }
+
+        const status = reportStatusFor(draft);
+
+        const existingResult = await client.query(
+            `SELECT id, report_status, current_version_number
+             FROM reports
+             WHERE his_order_id = $1
+               AND report_status <> 'cancelled'
+             ORDER BY created_at DESC
+             LIMIT 1
+             FOR UPDATE`,
+            [String(draft.orderId)]
+        );
+
+        const existing = existingResult.rows[0];
+
+        if (
+            existing?.report_status === 'finalized' &&
+            status !== 'finalized'
+        ) {
+            const error = new Error(
+                'This report is finalized and cannot be overwritten.'
+            );
+            error.status = 409;
+            throw error;
+        }
+
+        let reportId;
+        let versionNumber;
+
+        // ------------------------------------------
+        // UPDATE EXISTING REPORT
+        // ------------------------------------------
+
+        if (existing) {
+            reportId = existing.id;
+            versionNumber =
+                Number(existing.current_version_number) + 1;
+
+            await client.query(
+                `UPDATE reports
+                 SET patient_id = $2,
+                     procedure_type = $3,
+                     template_version_id = $4,
+                     report_content = $5::jsonb,
+                     report_status = $6::varchar(20),
+                     current_version_number = $7,
+                     updated_at = NOW(),
+
+                     finalized_at = CASE
+                         WHEN $6::varchar(20) = 'finalized'
+                         THEN COALESCE(finalized_at, NOW())
+                         ELSE finalized_at
+                     END,
+
+                     finalized_by = CASE
+                         WHEN $6::varchar(20) = 'finalized'
+                         THEN $8::uuid
+                         ELSE finalized_by
+                     END,
+
+                     reviewed_by = CASE
+                         WHEN $6::varchar(20) = 'in_review'
+                         THEN $8::uuid
+                         ELSE reviewed_by
+                     END
+
+                 WHERE id = $1`,
+                [
+                    reportId,
+                    String(draft.patientId),
+                    draft.procedure || 'Upper GI Endoscopy',
+                    templateResult.rows[0].id,
+                    JSON.stringify(draft),
+                    status,
+                    versionNumber,
+                    userId
+                ]
+            );
+
+        } else {
+
+            // --------------------------------------
+            // INSERT NEW REPORT
+            // --------------------------------------
+
+            versionNumber = 1;
+
+            const created = await client.query(
+                `INSERT INTO reports
+                    (
+                        his_order_id,
+                        patient_id,
+                        procedure_type,
+                        template_version_id,
+                        report_content,
+                        report_status,
+                        current_version_number,
+                        created_by,
+                        reviewed_by,
+                        finalized_by,
+                        finalized_at
+                    )
+                 VALUES (
+                    $1,
+                    $2,
+                    $3,
+                    $4,
+                    $5::jsonb,
+                    $6::varchar(20),
+                    1,
+                    $7::uuid,
+
+                    CASE
+                        WHEN $6::varchar(20) = 'in_review'
+                        THEN $7::uuid
+                        ELSE NULL
+                    END,
+
+                    CASE
+                        WHEN $6::varchar(20) = 'finalized'
+                        THEN $7::uuid
+                        ELSE NULL
+                    END,
+
+                    CASE
+                        WHEN $6::varchar(20) = 'finalized'
+                        THEN NOW()
+                        ELSE NULL
+                    END
+                 )
+                 RETURNING id`,
+                [
+                    String(draft.orderId),
+                    String(draft.patientId),
+                    draft.procedure || 'Upper GI Endoscopy',
+                    templateResult.rows[0].id,
+                    JSON.stringify(draft),
+                    status,
+                    userId
+                ]
+            );
+
+            reportId = created.rows[0].id;
+        }
+
+        // ------------------------------------------
+        // SAVE REPORT VERSION
+        // ------------------------------------------
+
+        await client.query(
+            `INSERT INTO report_versions
+                (
+                    report_id,
+                    version_number,
+                    report_content,
+                    changed_by,
+                    change_reason
+                )
+             VALUES ($1, $2, $3::jsonb, $4, $5)`,
+            [
+                reportId,
+                versionNumber,
+                JSON.stringify(draft),
+                userId,
+                existing
+                    ? `Application save: ${status}`
+                    : 'Initial report save'
+            ]
+        );
+
+        // ------------------------------------------
+        // AUDIT LOG
+        // ------------------------------------------
+
+        await client.query(
+            `INSERT INTO audit_logs
+                (user_id, report_id, action, details)
+             VALUES ($1, $2, $3, $4::jsonb)`,
+            [
+                userId,
+                reportId,
+                `report_${status}`,
+                JSON.stringify({
+                    hisOrderId: draft.orderId,
+                    versionNumber
+                })
+            ]
+        );
+
+        await client.query('COMMIT');
+
+        return {
+            id: reportId,
+            versionNumber,
+            reportStatus: status
+        };
+
+    } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+
+    } finally {
+        client.release();
+    }
+}
+
+// --------------------------------------------------
+// 11. GET ALL SAVED REPORTS
+// --------------------------------------------------
+
+app.get('/api/reports', async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT
+                id,
+                his_order_id,
+                patient_id,
+                procedure_type,
+                report_content,
+                report_status,
+                current_version_number,
+                created_at,
+                updated_at,
+                finalized_at
+             FROM reports
+             WHERE report_status <> 'cancelled'
+             ORDER BY updated_at DESC`
+        );
+
+        return res.json({
+            reports: result.rows.map((row) => ({
+                ...row.report_content,
+                _dbReportId: row.id,
+                orderId: row.his_order_id,
+                patientId: row.patient_id,
+                procedure: row.procedure_type,
+                status:
+                    row.report_status === 'in_review'
+                        ? 'marked_for_review'
+                        : row.report_status,
+                finalized: row.report_status === 'finalized',
+                updatedAt: row.updated_at,
+                databaseVersion: row.current_version_number
+            }))
+        });
+
+    } catch (error) {
+        console.error(
+            'PostgreSQL report list error:',
+            error
+        );
+
+        return res.status(500).json({
+            error: 'Unable to load saved reports from PostgreSQL'
+        });
+    }
+});
+
+// --------------------------------------------------
+// 12. GET REPORT BY HIS ORDER ID
+// --------------------------------------------------
+
+app.get('/api/reports/order/:orderId', async (req, res) => {
+    try {
+        const result = await pool.query(
+            `SELECT
+                id,
+                his_order_id,
+                patient_id,
+                procedure_type,
+                report_content,
+                report_status,
+                current_version_number,
+                updated_at
+             FROM reports
+             WHERE his_order_id = $1
+               AND report_status <> 'cancelled'
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [req.params.orderId]
+        );
+
+        if (!result.rows[0]) {
+            return res.status(404).json({
+                error: 'Saved report not found'
+            });
+        }
+
+        const row = result.rows[0];
+
+        return res.json({
+            report: {
+                ...row.report_content,
+                _dbReportId: row.id,
+                orderId: row.his_order_id,
+                patientId: row.patient_id,
+                procedure: row.procedure_type,
+                status:
+                    row.report_status === 'in_review'
+                        ? 'marked_for_review'
+                        : row.report_status,
+                finalized: row.report_status === 'finalized',
+                updatedAt: row.updated_at,
+                databaseVersion: row.current_version_number
+            }
+        });
+
+    } catch (error) {
+        console.error(
+            'PostgreSQL report retrieval error:',
+            error
+        );
+
+        return res.status(500).json({
+            error: 'Unable to retrieve report from PostgreSQL'
+        });
+    }
+});
+
+// --------------------------------------------------
+// 13. SAVE / UPDATE REPORT
+// --------------------------------------------------
+
+app.post('/api/reports/draft', async (req, res) => {
+    try {
+        const result = await persistReport(req.body?.report);
+
+        return res.status(200).json({
+            ok: true,
+            ...result
+        });
+
+    } catch (error) {
+        console.error(
+            'PostgreSQL report save error:',
+            error
+        );
+
+        return res.status(error.status || 500).json({
+            error: error.message || 'Unable to save report'
+        });
+    }
+});
+
+// --------------------------------------------------
+// 14. SERVER START
 // --------------------------------------------------
 
 const PORT = process.env.PORT || 4000;
 
-app.listen(PORT, () => {
-    console.log('----------------------------------------');
-    console.log('ENDOCARE backend started');
-    console.log(`Server: http://localhost:${PORT}`);
-    console.log(`MetaFLO configured: ${configured()}`);
-    console.log('----------------------------------------');
-});
+async function startServer() {
+    try {
+        await ensureDevelopmentRecords();
+
+        console.log(
+            'PostgreSQL development user and report templates ready'
+        );
+
+    } catch (error) {
+        console.error(
+            'PostgreSQL initialization failed:',
+            error.message
+        );
+
+        process.exit(1);
+    }
+
+    app.listen(PORT, () => {
+        console.log('----------------------------------------');
+        console.log('ENDOCARE backend started');
+        console.log(`Server: http://localhost:${PORT}`);
+        console.log(`MetaFLO configured: ${configured()}`);
+        console.log('----------------------------------------');
+    });
+}
+
+startServer();
