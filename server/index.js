@@ -12,14 +12,29 @@ import { ensureDevelopmentRecords } from './config/dev-setup.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+// Load environment configuration
 dotenv.config({
     path: path.join(__dirname, '..', '.env')
 });
 
 const app = express();
 
+const PORT = process.env.PORT || 4000;
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+
 // --------------------------------------------------
-// 1. DEMO DATA
+// 1. EXPRESS MIDDLEWARE
+// --------------------------------------------------
+
+app.use(express.json({ limit: '10mb' }));
+
+app.use(cors({
+    origin: process.env.FRONTEND_URL || 'http://localhost:5173',
+    credentials: true
+}));
+
+// --------------------------------------------------
+// 2. DEMO DATA
 // Synthetic records only. Not real patient records.
 // --------------------------------------------------
 
@@ -47,7 +62,7 @@ const demoOrders = [
 ];
 
 // --------------------------------------------------
-// 2. CONFIGURATION
+// 3. CONFIGURATION
 // --------------------------------------------------
 
 const configured = () => Boolean(
@@ -58,7 +73,7 @@ const configured = () => Boolean(
 );
 
 // --------------------------------------------------
-// 3. NORMALIZE METAFLO ORDER DATA
+// 4. NORMALIZE METAFLO ORDER DATA
 // --------------------------------------------------
 
 const normalizeOrder = (o) => ({
@@ -77,10 +92,10 @@ const normalizeOrder = (o) => ({
 });
 
 // --------------------------------------------------
-// 4. METAFLO API REQUEST
+// 5. METAFLO API REQUEST
 // --------------------------------------------------
 
-async function metaflo(path) {
+async function metaflo(endpoint) {
     const apiKey = process.env.METAFLO_API_KEY;
     const apiSecret = process.env.METAFLO_API_SECRET;
 
@@ -94,7 +109,7 @@ async function metaflo(path) {
         throw new Error('METAFLO_BASE_URL is missing');
     }
 
-    const url = new URL(path, baseUrl);
+    const url = new URL(endpoint, baseUrl);
 
     const headers = {
         Accept: 'application/json',
@@ -137,7 +152,7 @@ async function metaflo(path) {
 }
 
 // --------------------------------------------------
-// 5. EXTRACT FRAPPE RESPONSE
+// 6. EXTRACT FRAPPE RESPONSE
 // --------------------------------------------------
 
 function extractOrders(response) {
@@ -156,22 +171,44 @@ function extractOrders(response) {
 }
 
 // --------------------------------------------------
-// 6. HEALTH CHECK
+// 7. HEALTH CHECK
 // --------------------------------------------------
 
-app.get('/api/health', (req, res) => {
-    res.json({
-        ok: true,
-        source: configured() ? 'metaflo' : 'demo',
-        metafloConfigured: configured(),
-        authentication: configured()
-            ? 'Frappe token authentication'
-            : 'Not configured'
-    });
+app.get('/api/health', async (req, res) => {
+    try {
+        const dbResult = await pool.query(`
+            SELECT current_database() AS database,
+                   current_user AS database_user
+        `);
+
+        return res.json({
+            ok: true,
+            source: configured() ? 'metaflo' : 'demo',
+            metafloConfigured: configured(),
+            database: {
+                connected: true,
+                name: dbResult.rows[0].database,
+                user: dbResult.rows[0].database_user
+            },
+            environment: process.env.NODE_ENV || 'development',
+            authentication: 'HIS authentication integration pending'
+        });
+
+    } catch (error) {
+        console.error('Health check failed:', error);
+
+        return res.status(503).json({
+            ok: false,
+            database: {
+                connected: false
+            },
+            error: 'Database connection failed'
+        });
+    }
 });
 
 // --------------------------------------------------
-// 7. FILTER AND SORT ORDERS
+// 8. FILTER AND SORT ORDERS
 // --------------------------------------------------
 
 const filterAndSortOrders = (orders, fromDate, toDate) =>
@@ -193,7 +230,7 @@ const filterAndSortOrders = (orders, fromDate, toDate) =>
         );
 
 // --------------------------------------------------
-// 8. GET ORDERS API
+// 9. GET ORDERS API
 // --------------------------------------------------
 
 app.get('/api/orders', async (req, res) => {
@@ -209,6 +246,13 @@ app.get('/api/orders', async (req, res) => {
     }
 
     if (!configured()) {
+        if (IS_PRODUCTION) {
+            return res.status(503).json({
+                source: 'demo',
+                error: 'MetaFLO is not configured on the production server.'
+            });
+        }
+
         return res.json({
             source: 'demo',
             orders: filterAndSortOrders(
@@ -224,20 +268,20 @@ app.get('/api/orders', async (req, res) => {
             process.env.METAFLO_ORDERS_PATH ||
             '/api/method/get_endoscopy_orders';
 
-        const path = new URL(endpoint, 'http://local');
+        const url = new URL(endpoint, 'http://local');
 
         if (fromDate) {
-            path.searchParams.set('from_date', fromDate);
+            url.searchParams.set('from_date', fromDate);
         }
 
         if (toDate) {
-            path.searchParams.set('to_date', toDate);
+            url.searchParams.set('to_date', toDate);
         }
 
-        path.searchParams.set('limit', '150');
+        url.searchParams.set('limit', '150');
 
         const response = await metaflo(
-            path.pathname + path.search
+            url.pathname + url.search
         );
 
         const rawOrders = extractOrders(response);
@@ -266,13 +310,19 @@ app.get('/api/orders', async (req, res) => {
 });
 
 // --------------------------------------------------
-// 9. GET PATIENT API
+// 10. GET PATIENT API
 // --------------------------------------------------
 
 app.get('/api/patients/:id', async (req, res) => {
     const patientId = req.params.id;
 
     if (!configured()) {
+        if (IS_PRODUCTION) {
+            return res.status(503).json({
+                error: 'MetaFLO is not configured on the production server.'
+            });
+        }
+
         const patient = demoOrders.find(
             (o) => o.patientId === patientId
         );
@@ -292,12 +342,12 @@ app.get('/api/patients/:id', async (req, res) => {
             process.env.METAFLO_PATIENT_PATH ||
             '/api/method/get_patient_details';
 
-        const path = new URL(endpoint, 'http://local');
+        const url = new URL(endpoint, 'http://local');
 
-        path.searchParams.set('patient_id', patientId);
+        url.searchParams.set('patient_id', patientId);
 
         const response = await metaflo(
-            path.pathname + path.search
+            url.pathname + url.search
         );
 
         return res.json({
@@ -316,23 +366,16 @@ app.get('/api/patients/:id', async (req, res) => {
 });
 
 // --------------------------------------------------
-// 9b. SERVE BUILT FRONTEND (production: run `npm run build` first)
-// --------------------------------------------------
-
-const distDir = path.join(__dirname, '..', 'dist');
-if (fs.existsSync(distDir)) {
-    app.use(express.static(distDir));
-    app.get(/^(?!\/api).*/, (req, res) => res.sendFile(path.join(distDir, 'index.html')));
-}
-
-// --------------------------------------------------
-// 10. POSTGRESQL REPORT PERSISTENCE
+// 11. POSTGRESQL DEVELOPMENT USER
 // --------------------------------------------------
 
 const developmentUserId = async (client) => {
-    // First find the development account using either stable identifier.
-    // The email fallback handles databases where the user was created
-    // before his_user_id was populated.
+    if (IS_PRODUCTION) {
+        throw new Error(
+            'Development user cannot be used in production.'
+        );
+    }
+
     let result = await client.query(
         `SELECT id
          FROM users
@@ -344,7 +387,6 @@ const developmentUserId = async (client) => {
         ['ENDOCARE_LOCAL_DEV', 'endocare-dev@localhost']
     );
 
-    // Create the development user only if it does not exist.
     if (!result.rows[0]) {
         result = await client.query(
             `INSERT INTO users (
@@ -354,31 +396,35 @@ const developmentUserId = async (client) => {
                 email,
                 department_id,
                 is_active
-             )
-             VALUES (
+            )
+            VALUES (
                 'ENDOCARE_LOCAL_DEV',
                 'DEV-001',
                 'ENDOCARE Development User',
                 'endocare-dev@localhost',
                 'GASTRO',
                 TRUE
-             )
-             ON CONFLICT (his_user_id)
-             DO UPDATE SET
+            )
+            ON CONFLICT (his_user_id)
+            DO UPDATE SET
                 is_active = TRUE,
                 updated_at = NOW()
-             RETURNING id`
+            RETURNING id`
         );
     }
 
     if (!result.rows[0]) {
         throw new Error(
-            'Could not find or initialize the ENDOCARE development user. Check the users table and dev-setup.js.'
+            'Could not find or initialize the ENDOCARE development user.'
         );
     }
 
     return result.rows[0].id;
 };
+
+// --------------------------------------------------
+// 12. REPORT STATUS AND TEMPLATE HELPERS
+// --------------------------------------------------
 
 const reportStatusFor = (draft) => {
     if (
@@ -400,12 +446,25 @@ const templateCodeFor = (procedure) =>
         ? 'ENDOCARE_COLONOSCOPY'
         : 'ENDOCARE_UGI';
 
-async function persistReport(draft) {
+// --------------------------------------------------
+// 13. POSTGRESQL REPORT PERSISTENCE
+// --------------------------------------------------
+
+async function persistReport(draft, authenticatedUserId = null) {
     if (!draft || !draft.orderId || !draft.patientId) {
         const error = new Error(
             'orderId and patientId are required to save a report'
         );
         error.status = 400;
+        throw error;
+    }
+
+    // Production report writes require a verified HIS user.
+    if (IS_PRODUCTION && !authenticatedUserId) {
+        const error = new Error(
+            'HIS authentication is required before saving reports.'
+        );
+        error.status = 401;
         throw error;
     }
 
@@ -419,7 +478,24 @@ async function persistReport(draft) {
             [String(draft.orderId)]
         );
 
-        const userId = await developmentUserId(client);
+        const userId = authenticatedUserId || await developmentUserId(client);
+
+        const userResult = await client.query(
+            `SELECT id
+             FROM users
+             WHERE id = $1
+               AND is_active = TRUE
+             LIMIT 1`,
+            [userId]
+        );
+
+        if (!userResult.rows[0]) {
+            const error = new Error(
+                'The authenticated user does not exist or is inactive.'
+            );
+            error.status = 403;
+            throw error;
+        }
 
         const templateResult = await client.query(
             `SELECT tv.id
@@ -435,7 +511,7 @@ async function persistReport(draft) {
 
         if (!templateResult.rows[0]) {
             throw new Error(
-                'Report template metadata is not initialized'
+                'Report template metadata is not initialized.'
             );
         }
 
@@ -468,12 +544,10 @@ async function persistReport(draft) {
         let reportId;
         let versionNumber;
 
-        // ------------------------------------------
         // UPDATE EXISTING REPORT
-        // ------------------------------------------
-
         if (existing) {
             reportId = existing.id;
+
             versionNumber =
                 Number(existing.current_version_number) + 1;
 
@@ -519,10 +593,7 @@ async function persistReport(draft) {
             );
 
         } else {
-
-            // --------------------------------------
             // INSERT NEW REPORT
-            // --------------------------------------
 
             versionNumber = 1;
 
@@ -584,10 +655,7 @@ async function persistReport(draft) {
             reportId = created.rows[0].id;
         }
 
-        // ------------------------------------------
         // SAVE REPORT VERSION
-        // ------------------------------------------
-
         await client.query(
             `INSERT INTO report_versions
                 (
@@ -609,10 +677,7 @@ async function persistReport(draft) {
             ]
         );
 
-        // ------------------------------------------
         // AUDIT LOG
-        // ------------------------------------------
-
         await client.query(
             `INSERT INTO audit_logs
                 (user_id, report_id, action, details)
@@ -646,7 +711,7 @@ async function persistReport(draft) {
 }
 
 // --------------------------------------------------
-// 11. GET ALL SAVED REPORTS
+// 14. GET ALL SAVED REPORTS
 // --------------------------------------------------
 
 app.get('/api/reports', async (req, res) => {
@@ -698,7 +763,7 @@ app.get('/api/reports', async (req, res) => {
 });
 
 // --------------------------------------------------
-// 12. GET REPORT BY HIS ORDER ID
+// 15. GET REPORT BY HIS ORDER ID
 // --------------------------------------------------
 
 app.get('/api/reports/order/:orderId', async (req, res) => {
@@ -759,12 +824,20 @@ app.get('/api/reports/order/:orderId', async (req, res) => {
 });
 
 // --------------------------------------------------
-// 13. SAVE / UPDATE REPORT
+// 16. SAVE / UPDATE REPORT
 // --------------------------------------------------
 
 app.post('/api/reports/draft', async (req, res) => {
     try {
-        const result = await persistReport(req.body?.report);
+        // HIS authentication middleware is not yet installed.
+        // In production, this route will reject requests until
+        // a trusted authentication middleware populates req.user.
+        const authenticatedUserId = req.user?.id || null;
+
+        const result = await persistReport(
+            req.body?.report,
+            authenticatedUserId
+        );
 
         return res.status(200).json({
             ok: true,
@@ -784,35 +857,84 @@ app.post('/api/reports/draft', async (req, res) => {
 });
 
 // --------------------------------------------------
-// 14. SERVER START
+// 17. SERVE BUILT FRONTEND
 // --------------------------------------------------
 
-const PORT = process.env.PORT || 4000;
+const distDir = path.join(__dirname, '..', 'dist');
+
+if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+
+    app.get(/^(?!\/api).*/, (req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+    });
+}
+
+// --------------------------------------------------
+// 18. SERVER START
+// --------------------------------------------------
 
 async function startServer() {
     try {
-        await ensureDevelopmentRecords();
+        // Verify PostgreSQL connectivity before starting.
+        const dbResult = await pool.query(`
+            SELECT current_database() AS database,
+                   current_user AS database_user
+        `);
 
-        console.log(
-            'PostgreSQL development user and report templates ready'
-        );
+        console.log('PostgreSQL connected successfully.');
+        console.log('Database:', dbResult.rows[0].database);
+        console.log('Database user:', dbResult.rows[0].database_user);
+
+        // Development data must never be initialized automatically
+        // in production.
+        if (!IS_PRODUCTION && process.env.INIT_DEMO_DATA === 'true') {
+            await ensureDevelopmentRecords();
+
+            console.log(
+                'Development user and report templates initialized.'
+            );
+        }
 
     } catch (error) {
         console.error(
-            'PostgreSQL initialization failed:',
+            'Server initialization failed:',
             error.message
         );
 
         process.exit(1);
     }
 
-    app.listen(PORT, () => {
+    const server = app.listen(PORT, () => {
         console.log('----------------------------------------');
         console.log('ENDOCARE backend started');
         console.log(`Server: http://localhost:${PORT}`);
+        console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
         console.log(`MetaFLO configured: ${configured()}`);
+        console.log('PostgreSQL: Connected');
         console.log('----------------------------------------');
     });
+
+    // Graceful shutdown
+    const shutdown = () => {
+        console.log('Shutting down ENDOCARE server...');
+
+        server.close(async () => {
+            try {
+                await pool.end();
+
+                console.log('PostgreSQL connection pool closed.');
+                process.exit(0);
+
+            } catch (error) {
+                console.error('Shutdown error:', error);
+                process.exit(1);
+            }
+        });
+    };
+
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
 }
 
 startServer();
