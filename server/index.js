@@ -20,6 +20,8 @@ dotenv.config({
 const app = express();
 
 const PORT = process.env.PORT || 4000;
+// Listen only on localhost so the app is reachable through nginx, not directly on :PORT
+const HOST = process.env.HOST || '127.0.0.1';
 // URL prefix the whole app (frontend + API) is served under, e.g. /endocare
 const BASE_PATH = process.env.BASE_PATH || '/endocare';
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
@@ -912,10 +914,10 @@ async function startServer() {
     root.use(BASE_PATH, app);
     root.get('/', (req, res) => res.redirect(BASE_PATH + '/'));
 
-    const server = root.listen(PORT, () => {
+    const server = root.listen(PORT, HOST, () => {
         console.log('----------------------------------------');
         console.log('ENDOCARE backend started');
-        console.log(`Server: http://localhost:${PORT}${BASE_PATH}/`);
+        console.log(`Server: http://${HOST}:${PORT}${BASE_PATH}/`);
         console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
         console.log(`MetaFLO configured: ${configured()}`);
         console.log('PostgreSQL: Connected');
