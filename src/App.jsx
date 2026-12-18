@@ -4,6 +4,9 @@ import { Activity, ArrowLeft, Check, ChevronDown, Clock, FileImage, FilePlus2, F
 
 const STORE = 'endocare_reports_v2';
 
+// '/endocare' (from vite.config.js base)
+const API_BASE = import.meta.env.BASE_URL.replace(/\/$/, '');
+
 const normalizeProcedure = (procedure = '') =>
     (/colonoscopy/i.test(procedure) ? 'Colonoscopy' : 'Upper GI Endoscopy');
 
@@ -139,7 +142,7 @@ export default function App() {
             if (endDate) params.set('to_date', endDate);
 
             const r = await fetch(
-                '/api/orders' +
+                `${API_BASE}/api/orders` +
                 (params.toString() ? '?' + params.toString() : '')
             );
 
@@ -206,7 +209,7 @@ export default function App() {
         setSaved(localSaved);
 
         try {
-            const response = await fetch('/api/reports');
+            const response = await fetch(`${API_BASE}/api/reports`);
 
             if (!response.ok) {
                 throw new Error('Unable to load PostgreSQL reports');
@@ -321,7 +324,7 @@ export default function App() {
 
             try {
                 const response = await fetch(
-                    `/api/reports/order/${encodeURIComponent(orderId)}`
+                    `${API_BASE}/api/reports/order/${encodeURIComponent(orderId)}`
                 );
 
                 if (response.ok) {
@@ -449,7 +452,7 @@ export default function App() {
 
         // Save to PostgreSQL
         try {
-            const response = await fetch('/api/reports/draft', {
+            const response = await fetch(`${API_BASE}/api/reports/draft`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json'
@@ -764,7 +767,7 @@ export default function App() {
 
     const persistReportStatus = async (finalReport) => {
         try {
-            const response = await fetch('/api/reports/draft', {
+            const response = await fetch(`${API_BASE}/api/reports/draft`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json'
@@ -1705,7 +1708,7 @@ export default function App() {
                                 <div className="hospital-head">
                                     <img
                                         className="hospital-logo"
-                                        src="/amrita-logo.png"
+                                        src={`${import.meta.env.BASE_URL}amrita-logo.png`}
                                         alt="Amrita Hospitals"
                                     />
 
