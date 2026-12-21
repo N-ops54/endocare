@@ -1,7 +1,11 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, ArrowLeft, Check, ChevronDown, Clock, FileImage, FilePlus2, FileText, Mic, MicOff, Printer, RefreshCw, Save, Search, Stethoscope, Upload, UserRound, Wifi, WifiOff } from 'lucide-react';
-
+import {
+    hisFetch,
+    getCurrentEmployeeId,
+    getRoleFromEmployeeId
+} from './utils/hisAuth.js';
 const STORE = 'endocare_reports_v2';
 
 // '/endocare' (from vite.config.js base)
@@ -120,6 +124,10 @@ export default function App() {
     const [refreshing, setRefreshing] = useState(false);
     const [reviewMode, setReviewMode] = useState(false);
     const [listening, setListening] = useState(false);
+    // HIS Authentication state
+    const [currentUser, setCurrentUser] = useState(null);
+    const [authLoading, setAuthLoading] = useState(true);
+    const [authError, setAuthError] = useState('');
 
     const recognition = useRef(null);
     const fileRef = useRef(null);
@@ -141,7 +149,7 @@ export default function App() {
             if (startDate) params.set('from_date', startDate);
             if (endDate) params.set('to_date', endDate);
 
-            const r = await fetch(
+            const r = await hisFetch(
                 `${API_BASE}/api/orders` +
                 (params.toString() ? '?' + params.toString() : '')
             );
@@ -209,7 +217,7 @@ export default function App() {
         setSaved(localSaved);
 
         try {
-            const response = await fetch(`${API_BASE}/api/reports`);
+            const response = await hisFetch(`${API_BASE}/api/reports`);
 
             if (!response.ok) {
                 throw new Error('Unable to load PostgreSQL reports');
@@ -246,9 +254,77 @@ export default function App() {
         }
     };
 
+    // Authenticate through the backend before loading protected data.
     useEffect(() => {
-        load();
-        loadSavedReports();
+        let cancelled = false;
+
+        const initializeApp = async () => {
+            setAuthLoading(true);
+            setAuthError('');
+
+            const employeeId = getCurrentEmployeeId();
+
+            if (!employeeId) {
+                if (!cancelled) {
+                    setAuthError(
+                        'HIS login not detected. Please open ENDOCARE through HIS.'
+                    );
+                    setAuthLoading(false);
+                }
+                return;
+            }
+
+            const roleFromId = getRoleFromEmployeeId(employeeId);
+
+            if (!roleFromId) {
+                if (!cancelled) {
+                    setAuthError(
+                        'Your HIS employee ID does not have an ENDOCARE role.'
+                    );
+                    setAuthLoading(false);
+                }
+                return;
+            }
+
+            try {
+                const response = await hisFetch(`${API_BASE}/api/auth/me`);
+                const data = await response.json();
+
+                if (!response.ok || !data.authenticated || !data.user) {
+                    throw new Error(
+                        data.error || 'Unable to verify your HIS identity.'
+                    );
+                }
+
+                if (cancelled) return;
+
+                setCurrentUser(data.user);
+
+                // Load protected data only after backend authentication succeeds.
+                await Promise.all([
+                    load(),
+                    loadSavedReports()
+                ]);
+            } catch (error) {
+                console.error('ENDOCARE authentication failed:', error);
+
+                if (!cancelled) {
+                    setAuthError(
+                        error.message || 'Authentication failed. Please sign in through HIS.'
+                    );
+                }
+            } finally {
+                if (!cancelled) {
+                    setAuthLoading(false);
+                }
+            }
+        };
+
+        initializeApp();
+
+        return () => {
+            cancelled = true;
+        };
     }, []);
 
     // --------------------------------------------------
@@ -323,7 +399,7 @@ export default function App() {
             let old = allSaved[orderId] || null;
 
             try {
-                const response = await fetch(
+                const response = await hisFetch(
                     `${API_BASE}/api/reports/order/${encodeURIComponent(orderId)}`
                 );
 
@@ -452,7 +528,7 @@ export default function App() {
 
         // Save to PostgreSQL
         try {
-            const response = await fetch(`${API_BASE}/api/reports/draft`, {
+            const response = await hisFetch(`${API_BASE}/api/reports/draft`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json'
@@ -767,7 +843,7 @@ export default function App() {
 
     const persistReportStatus = async (finalReport) => {
         try {
-            const response = await fetch(`${API_BASE}/api/reports/draft`, {
+            const response = await hisFetch(`${API_BASE}/api/reports/draft`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json'
@@ -870,6 +946,35 @@ export default function App() {
     // 16. APPLICATION UI
     // Existing UI and report layout retained
     // --------------------------------------------------
+
+    if (authLoading) {
+        return (
+            <div className="app-shell">
+                <main className="main" style={{ display: 'grid', placeItems: 'center', minHeight: '100vh' }}>
+                    <div className="panel" style={{ padding: '32px', textAlign: 'center' }}>
+                        <h2>Verifying HIS login…</h2>
+                        <p>Please wait while ENDOCARE verifies your employee identity.</p>
+                    </div>
+                </main>
+            </div>
+        );
+    }
+
+    if (authError) {
+        return (
+            <div className="app-shell">
+                <main className="main" style={{ display: 'grid', placeItems: 'center', minHeight: '100vh' }}>
+                    <div className="panel" style={{ padding: '32px', textAlign: 'center', maxWidth: '480px' }}>
+                        <h2>Unable to access ENDOCARE</h2>
+                        <p>{authError}</p>
+                        <button className="primary-btn" onClick={() => window.location.reload()}>
+                            Retry
+                        </button>
+                    </div>
+                </main>
+            </div>
+        );
+    }
 
     return <div className="app-shell">
         <aside className="sidebar">
@@ -982,7 +1087,7 @@ export default function App() {
                         />
                     </button>
 
-                    <div className="avatar">DR</div>
+                    <div className="avatar" title={`${currentUser?.name || currentUser?.employeeId || "HIS user"} · ${currentUser?.role || "user"}`}>{String(currentUser?.name || currentUser?.employeeId || "DR").trim().slice(0, 2).toUpperCase()}</div>
                 </div>
             </header>
 
@@ -1188,14 +1293,14 @@ export default function App() {
 
                                     <td>
                                         <span className={`status ${saved[o.orderId]?.finalized ||
-                                                /finalized|completed/i.test(o.status || '')
-                                                ? 'done'
-                                                : saved[o.orderId]?.status === 'marked_for_review'
-                                                    ? 'marked-review'
-                                                    : saved[o.orderId] ||
-                                                        /draft|review/i.test(o.status || '')
-                                                        ? 'draft'
-                                                        : ''
+                                            /finalized|completed/i.test(o.status || '')
+                                            ? 'done'
+                                            : saved[o.orderId]?.status === 'marked_for_review'
+                                                ? 'marked-review'
+                                                : saved[o.orderId] ||
+                                                    /draft|review/i.test(o.status || '')
+                                                    ? 'draft'
+                                                    : ''
                                             }`}>
                                             {saved[o.orderId]?.finalized
                                                 ? 'Finalized'
@@ -1299,10 +1404,10 @@ export default function App() {
                                 </div>
 
                                 <span className={`status ${r.finalized
-                                        ? 'done'
-                                        : r.status === 'marked_for_review'
-                                            ? 'marked-review'
-                                            : 'draft'
+                                    ? 'done'
+                                    : r.status === 'marked_for_review'
+                                        ? 'marked-review'
+                                        : 'draft'
                                     }`}>
                                     {r.finalized
                                         ? 'Finalized'

@@ -10,6 +10,11 @@ import { fileURLToPath } from 'url';
 import { pool } from './config/db.js';
 import { ensureDevelopmentRecords } from './config/dev-setup.js';
 
+import {
+    hisAuth,
+    allowRoles
+} from './middleware/his-auth.js';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // Load environment configuration
@@ -195,7 +200,7 @@ app.get('/api/health', async (req, res) => {
                 user: dbResult.rows[0].database_user
             },
             environment: process.env.NODE_ENV || 'development',
-            authentication: 'HIS authentication integration pending'
+            authentication: 'HIS employee identity middleware enabled'
         });
 
     } catch (error) {
@@ -209,6 +214,22 @@ app.get('/api/health', async (req, res) => {
             error: 'Database connection failed'
         });
     }
+});
+
+// --------------------------------------------------
+// HIS AUTHENTICATION
+// All API routes below this point require HIS identity.
+// Health check remains publicly accessible.
+// --------------------------------------------------
+
+app.use('/api', hisAuth);
+
+// Return current logged-in user to frontend.
+app.get('/api/auth/me', (req, res) => {
+    return res.json({
+        authenticated: true,
+        user: req.user
+    });
 });
 
 // --------------------------------------------------
@@ -521,6 +542,18 @@ async function persistReport(draft, authenticatedUserId = null) {
 
         const status = reportStatusFor(draft);
 
+        if (
+            status === 'finalized' &&
+            !authenticatedUserId
+        ) {
+            const error = new Error(
+                'Authentication required to finalize report.'
+            );
+
+            error.status = 401;
+            throw error;
+        }
+
         const existingResult = await client.query(
             `SELECT id, report_status, current_version_number
              FROM reports
@@ -534,12 +567,9 @@ async function persistReport(draft, authenticatedUserId = null) {
 
         const existing = existingResult.rows[0];
 
-        if (
-            existing?.report_status === 'finalized' &&
-            status !== 'finalized'
-        ) {
+        if (existing?.report_status === 'finalized') {
             const error = new Error(
-                'This report is finalized and cannot be overwritten.'
+                'This report is already finalized and cannot be modified.'
             );
             error.status = 409;
             throw error;
@@ -831,34 +861,62 @@ app.get('/api/reports/order/:orderId', async (req, res) => {
 // 16. SAVE / UPDATE REPORT
 // --------------------------------------------------
 
+
 app.post('/api/reports/draft', async (req, res) => {
     try {
-        // HIS authentication middleware is not yet installed.
-        // In production, this route will reject requests until
-        // a trusted authentication middleware populates req.user.
-        const authenticatedUserId = req.user?.id || null;
+        const user = req.user;
+
+        if (!user) {
+            return res.status(401).json({
+                error: 'Authentication required.'
+            });
+        }
+
+        const report = req.body?.report;
+
+        if (!report) {
+            return res.status(400).json({
+                error: 'Report data is required.'
+            });
+        }
+
+        const isFinalized =
+            report.finalized === true ||
+            String(report.status || '').toLowerCase() === 'finalized';
+
+        // Only doctors and administrators can finalize.
+        if (
+            isFinalized &&
+            !['doctor', 'administrator'].includes(user.role)
+        ) {
+            return res.status(403).json({
+                error: 'Only doctors and administrators can finalize reports.'
+            });
+        }
 
         const result = await persistReport(
-            req.body?.report,
-            authenticatedUserId
+            report,
+            user.id
         );
 
         return res.status(200).json({
             ok: true,
+            user: {
+                employeeId: user.employeeId,
+                role: user.role
+            },
             ...result
         });
 
     } catch (error) {
-        console.error(
-            'PostgreSQL report save error:',
-            error
-        );
+        console.error('PostgreSQL report save error:', error);
 
         return res.status(error.status || 500).json({
             error: error.message || 'Unable to save report'
         });
     }
 });
+
 
 // --------------------------------------------------
 // 17. SERVE BUILT FRONTEND
