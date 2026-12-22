@@ -46,7 +46,8 @@ const normalizeOrigin = (value) => {
 };
 
 const CORS_ORIGIN = normalizeOrigin(
-    process.env.FRONTEND_URL || 'http://localhost:5173'
+    process.env.FRONTEND_URL ||
+    'https://test-his-l2.amritahospitals.org'
 );
 
 app.use(cors({
