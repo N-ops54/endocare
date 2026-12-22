@@ -37,8 +37,20 @@ const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
 app.use(express.json({ limit: '10mb' }));
 
+const normalizeOrigin = (value) => {
+    try {
+        return new URL(value).origin;
+    } catch {
+        return value;
+    }
+};
+
+const CORS_ORIGIN = normalizeOrigin(
+    process.env.FRONTEND_URL || 'http://localhost:5173'
+);
+
 app.use(cors({
-    origin: process.env.FRONTEND_URL || 'http://localhost:5173',
+    origin: CORS_ORIGIN,
     credentials: true
 }));
 
