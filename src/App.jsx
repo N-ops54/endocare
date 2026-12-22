@@ -3,8 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, ArrowLeft, Check, ChevronDown, Clock, FileImage, FilePlus2, FileText, Mic, MicOff, Printer, RefreshCw, Save, Search, Stethoscope, Upload, UserRound, Wifi, WifiOff } from 'lucide-react';
 import {
     hisFetch,
-    getCurrentEmployeeId,
-    getRoleFromEmployeeId
+    getCurrentEmployeeId
 } from './utils/hisAuth.js';
 const STORE = 'endocare_reports_v2';
 
@@ -132,6 +131,16 @@ export default function App() {
     const recognition = useRef(null);
     const fileRef = useRef(null);
     const previousOrderIds = useRef(null);
+
+    // Normalized role helpers derived from PostgreSQL roles array
+    const userRoles = useMemo(
+        () => Array.isArray(currentUser?.roles)
+            ? currentUser.roles.map(role => String(role).trim().toLowerCase())
+            : [],
+        [currentUser]
+    );
+
+    const isDoctor = userRoles.includes('doctor');
 
     // --------------------------------------------------
     // 1. LOAD ORDERS FROM METAFLO / DEMO API
@@ -274,18 +283,6 @@ export default function App() {
                 return;
             }
 
-            const roleFromId = getRoleFromEmployeeId(employeeId);
-
-            if (!roleFromId) {
-                if (!cancelled) {
-                    setAuthError(
-                        'Your HIS employee ID does not have an ENDOCARE role.'
-                    );
-                    setAuthLoading(false);
-                }
-                return;
-            }
-
             try {
                 const response = await hisFetch(`${API_BASE}/api/auth/me`);
                 const data = await response.json();
@@ -298,7 +295,14 @@ export default function App() {
 
                 if (cancelled) return;
 
-                setCurrentUser(data.user);
+                const normalizedRoles = Array.isArray(data.user.roles)
+                    ? data.user.roles.map(role => String(role).trim().toLowerCase())
+                    : [];
+
+                setCurrentUser({
+                    ...data.user,
+                    roles: normalizedRoles
+                });
 
                 // Load protected data only after backend authentication succeeds.
                 await Promise.all([
@@ -856,9 +860,11 @@ export default function App() {
             const data = await response.json();
 
             if (!response.ok) {
-                throw new Error(
+                const error = new Error(
                     data.error || 'Unable to save report status'
                 );
+                error.status = response.status;
+                throw error;
             }
 
             const all = {
@@ -873,7 +879,7 @@ export default function App() {
 
             setSaved(all);
 
-            return true;
+            return { ok: true };
 
         } catch (error) {
             console.error(
@@ -881,7 +887,16 @@ export default function App() {
                 error
             );
 
-            // Preserve the existing local fallback
+            if (error.status === 401 || error.status === 403 || error.status === 409) {
+                return {
+                    ok: false,
+                    rejected: true,
+                    status: error.status,
+                    error: error.message
+                };
+            }
+
+            // Preserve the existing local fallback for transient network/server errors
             try {
                 const all = {
                     ...JSON.parse(localStorage.getItem(STORE) || '{}'),
@@ -899,11 +914,16 @@ export default function App() {
                 // Browser storage may also be unavailable
             }
 
-            return false;
+            return { ok: false, rejected: false, error: error.message };
         }
     };
 
     const finalize = async () => {
+        if (!isDoctor) {
+            setNotice('Only users with the doctor role can finalize reports.');
+            return;
+        }
+
         const errors = validationErrors();
 
         if (errors.length) {
@@ -924,13 +944,20 @@ export default function App() {
             updatedAt: new Date().toISOString()
         };
 
+        const result = await persistReportStatus(final);
+
+        if (result.rejected) {
+            setNotice(
+                result.error || 'You are not authorized to finalize this report.'
+            );
+            return;
+        }
+
         setReport(final);
         setReviewMode(true);
 
-        const success = await persistReportStatus(final);
-
         setNotice(
-            success
+            result.ok
                 ? 'Report finalized and saved to PostgreSQL. Use Print / Save PDF to export.'
                 : 'Report finalized on this device; PostgreSQL sync failed.'
         );
@@ -1087,7 +1114,7 @@ export default function App() {
                         />
                     </button>
 
-                    <div className="avatar" title={`${currentUser?.name || currentUser?.employeeId || "HIS user"} · ${currentUser?.role || "user"}`}>{String(currentUser?.name || currentUser?.employeeId || "DR").trim().slice(0, 2).toUpperCase()}</div>
+                    <div className="avatar" title={`${currentUser?.name || currentUser?.employeeId || "HIS user"} · ${userRoles.length ? userRoles.join(', ') : "user"}`}>{String(currentUser?.name || currentUser?.employeeId || "DR").trim().slice(0, 2).toUpperCase()}</div>
                 </div>
             </header>
 
@@ -1492,7 +1519,7 @@ export default function App() {
                                 Print / Save PDF
                             </button>
 
-                            {reviewMode &&
+                            {reviewMode && isDoctor &&
                                 <button
                                     className="primary-btn approve-btn"
                                     onClick={finalize}

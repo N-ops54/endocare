@@ -605,12 +605,6 @@ async function persistReport(draft, authenticatedUserId = null) {
                          WHEN $6::varchar(20) = 'finalized'
                          THEN $8::uuid
                          ELSE finalized_by
-                     END,
-
-                     reviewed_by = CASE
-                         WHEN $6::varchar(20) = 'in_review'
-                         THEN $8::uuid
-                         ELSE reviewed_by
                      END
 
                  WHERE id = $1`,
@@ -656,11 +650,7 @@ async function persistReport(draft, authenticatedUserId = null) {
                     1,
                     $7::uuid,
 
-                    CASE
-                        WHEN $6::varchar(20) = 'in_review'
-                        THEN $7::uuid
-                        ELSE NULL
-                    END,
+                    NULL,
 
                     CASE
                         WHEN $6::varchar(20) = 'finalized'
@@ -880,17 +870,21 @@ app.post('/api/reports/draft', async (req, res) => {
             });
         }
 
+        const userRoles = Array.isArray(user.roles)
+            ? user.roles.map((role) => String(role).trim().toLowerCase())
+            : [];
+
         const isFinalized =
             report.finalized === true ||
             String(report.status || '').toLowerCase() === 'finalized';
 
-        // Only doctors and administrators can finalize.
+        // Only doctors can finalize reports.
         if (
             isFinalized &&
-            !['doctor', 'administrator'].includes(user.role)
+            !userRoles.includes('doctor')
         ) {
             return res.status(403).json({
-                error: 'Only doctors and administrators can finalize reports.'
+                error: 'Only doctors can finalize reports.'
             });
         }
 
@@ -903,7 +897,7 @@ app.post('/api/reports/draft', async (req, res) => {
             ok: true,
             user: {
                 employeeId: user.employeeId,
-                role: user.role
+                roles: userRoles
             },
             ...result
         });

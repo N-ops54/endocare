@@ -1,9 +1,17 @@
+const COOKIE_NAMES = [
+    'AHISUserName',
+    'report_user'
+];
 
-const COOKIE_NAMES = ['AHISUserName', 'report_user'];
+// --------------------------------------------------
+// READ COOKIE
+// --------------------------------------------------
 
-// Read employee ID from the HIS browser cookie.
 function readCookie(name) {
-    if (typeof document === 'undefined' || !document.cookie) {
+    if (
+        typeof document === 'undefined' ||
+        !document.cookie
+    ) {
         return null;
     }
 
@@ -23,7 +31,13 @@ function readCookie(name) {
                 );
 
                 return value || null;
-            } catch {
+
+            } catch (error) {
+                console.error(
+                    `Unable to decode ${name} cookie:`,
+                    error
+                );
+
                 return null;
             }
         }
@@ -32,7 +46,10 @@ function readCookie(name) {
     return null;
 }
 
-// Get the current HIS employee ID.
+// --------------------------------------------------
+// GET CURRENT HIS EMPLOYEE ID
+// --------------------------------------------------
+
 export function getCurrentEmployeeId() {
     for (const cookieName of COOKIE_NAMES) {
         const value = readCookie(cookieName);
@@ -45,23 +62,10 @@ export function getCurrentEmployeeId() {
     return null;
 }
 
-// Map employee ID prefix to ENDOCARE role.
-export function getRoleFromEmployeeId(employeeId) {
-    const id = String(employeeId || '').trim().toLowerCase();
+// --------------------------------------------------
+// AUTHENTICATION HEADERS
+// --------------------------------------------------
 
-    if (!id) return null;
-
-    if (id.startsWith('mc')) return 'doctor';
-
-    if (id.startsWith('af')) return 'administrator';
-
-    if (id.startsWith('e')) return 'technician';
-
-    // Reject unknown employee ID prefixes.
-    return null;
-}
-
-// Build authentication headers for backend API requests.
 export function getAuthHeaders() {
     const employeeId = getCurrentEmployeeId();
 
@@ -71,23 +75,20 @@ export function getAuthHeaders() {
         );
     }
 
-    const role = getRoleFromEmployeeId(employeeId);
-
-    if (!role) {
-        throw new Error(
-            'Invalid HIS employee ID. Please contact the administrator.'
-        );
-    }
-
     return {
         'X-HIS-Employee-ID': employeeId
     };
 }
 
-// Authenticated fetch wrapper.
+// --------------------------------------------------
+// AUTHENTICATED FETCH
+// --------------------------------------------------
+
 export async function hisFetch(url, options = {}) {
+    const authHeaders = getAuthHeaders();
+
     const headers = {
-        ...getAuthHeaders(),
+        ...authHeaders,
         ...(options.headers || {})
     };
 

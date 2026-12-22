@@ -1,24 +1,7 @@
-
 import { pool } from '../config/db.js';
 
 // --------------------------------------------------
-// 1. EMPLOYEE ID TO ROLE MAPPING
-// --------------------------------------------------
-
-export function getRoleFromEmployeeId(employeeId) {
-    const id = String(employeeId || '').trim().toLowerCase();
-
-    if (!id) return null;
-
-    if (id.startsWith('mc')) return 'doctor';
-
-    if (id.startsWith('af')) return 'administrator';
-
-    return 'technician';
-}
-
-// --------------------------------------------------
-// 2. HIS AUTHENTICATION MIDDLEWARE
+// HIS AUTHENTICATION MIDDLEWARE
 // --------------------------------------------------
 
 export async function hisAuth(req, res, next) {
@@ -33,54 +16,16 @@ export async function hisAuth(req, res, next) {
         });
     }
 
-    const roleName = getRoleFromEmployeeId(employeeId);
-
-    if (!roleName) {
-        return res.status(401).json({
-            authenticated: false,
-            error: 'Invalid HIS employee ID.'
-        });
-    }
-
     let client;
 
     try {
         client = await pool.connect();
 
-        await client.query('BEGIN');
-
         // --------------------------------------------------
-        // 1. Retrieve or create mapped role
+        // 1. Find the employee in the existing users table
         // --------------------------------------------------
 
-        await client.query(
-            `INSERT INTO roles (role_name, description)
-             VALUES ($1, $2)
-             ON CONFLICT (role_name) DO NOTHING`,
-            [
-                roleName,
-                `Automatically mapped ENDOCARE ${roleName} role`
-            ]
-        );
-
-        const roleResult = await client.query(
-            `SELECT id, role_name
-             FROM roles
-             WHERE role_name = $1`,
-            [roleName]
-        );
-
-        if (!roleResult.rows.length) {
-            throw new Error(`Role not found: ${roleName}`);
-        }
-
-        const roleId = roleResult.rows[0].id;
-
-        // --------------------------------------------------
-        // 2. Retrieve existing employee
-        // --------------------------------------------------
-
-        let userResult = await client.query(
+        const userResult = await client.query(
             `SELECT
                 id,
                 his_user_id,
@@ -88,133 +33,79 @@ export async function hisAuth(req, res, next) {
                 full_name,
                 is_active
              FROM users
-             WHERE his_user_id = $1
-             FOR UPDATE`,
+             WHERE employee_id = $1
+                OR his_user_id = $1
+             LIMIT 1`,
             [employeeId]
         );
 
-        let user;
+        if (!userResult.rows.length) {
+            return res.status(403).json({
+                authenticated: false,
+                error: 'Your employee account is not registered in ENDOCARE. Contact the administrator.'
+            });
+        }
 
-        if (userResult.rows.length) {
-            user = userResult.rows[0];
+        const user = userResult.rows[0];
 
-            // Never automatically reactivate inactive employees.
-            if (!user.is_active) {
-                await client.query('ROLLBACK');
+        // --------------------------------------------------
+        // 2. Check whether the employee account is active
+        // --------------------------------------------------
 
-                return res.status(403).json({
-                    authenticated: false,
-                    error: 'Your ENDOCARE account is inactive. Contact the administrator.'
-                });
-            }
-
-        } else {
-            // --------------------------------------------------
-            // 3. Create new employee
-            // --------------------------------------------------
-
-            userResult = await client.query(
-                `INSERT INTO users (
-                    his_user_id,
-                    employee_id,
-                    full_name,
-                    is_active
-                )
-                VALUES ($1, $1, $1, TRUE)
-                ON CONFLICT (his_user_id)
-                DO NOTHING
-                RETURNING
-                    id,
-                    his_user_id,
-                    employee_id,
-                    full_name,
-                    is_active`,
-                [employeeId]
-            );
-
-            if (userResult.rows.length) {
-                user = userResult.rows[0];
-            } else {
-                // Handle a concurrent first-login insertion.
-                userResult = await client.query(
-                    `SELECT
-                        id,
-                        his_user_id,
-                        employee_id,
-                        full_name,
-                        is_active
-                     FROM users
-                     WHERE his_user_id = $1
-                     FOR UPDATE`,
-                    [employeeId]
-                );
-
-                user = userResult.rows[0];
-            }
-
-            if (!user || !user.is_active) {
-                await client.query('ROLLBACK');
-
-                return res.status(403).json({
-                    authenticated: false,
-                    error: 'Employee account is inactive or unavailable.'
-                });
-            }
+        if (!user.is_active) {
+            return res.status(403).json({
+                authenticated: false,
+                error: 'Your ENDOCARE account is inactive. Contact the administrator.'
+            });
         }
 
         // --------------------------------------------------
-        // 4. Synchronize only the prefix-derived role
+        // 3. Retrieve ALL roles assigned in PostgreSQL
         // --------------------------------------------------
 
-        await client.query(
-            `DELETE FROM user_roles
-             WHERE user_id = $1
-               AND role_id <> $2`,
-            [user.id, roleId]
+        const rolesResult = await client.query(
+            `SELECT
+                r.id,
+                LOWER(TRIM(r.role_name)) AS role_name
+             FROM user_roles ur
+             INNER JOIN roles r
+                ON r.id = ur.role_id
+             WHERE ur.user_id = $1
+             ORDER BY r.role_name`,
+            [user.id]
         );
 
-        await client.query(
-            `INSERT INTO user_roles (
-                user_id,
-                role_id
-            )
-            VALUES ($1, $2)
-            ON CONFLICT (user_id, role_id) DO NOTHING`,
-            [user.id, roleId]
+        const roles = rolesResult.rows.map(
+            row => row.role_name
         );
 
-        await client.query('COMMIT');
+        if (roles.length === 0) {
+            return res.status(403).json({
+                authenticated: false,
+                error: 'No ENDOCARE role is assigned to your account. Contact the administrator.'
+            });
+        }
 
         // --------------------------------------------------
-        // 5. Attach authenticated employee to request
+        // 4. Attach authenticated user to the request
         // --------------------------------------------------
 
         req.user = {
             id: user.id,
+            hisUserId: user.his_user_id,
             employeeId: user.employee_id,
             name: user.full_name,
-            role: roleName
+            roles
         };
 
         return next();
 
     } catch (error) {
-        if (client) {
-            try {
-                await client.query('ROLLBACK');
-            } catch (rollbackError) {
-                console.error(
-                    'HIS authentication rollback failed:',
-                    rollbackError
-                );
-            }
-        }
-
         console.error('HIS authentication error:', error);
 
         return res.status(500).json({
             authenticated: false,
-            error: 'Unable to map HIS employee to ENDOCARE user.'
+            error: 'Unable to verify your ENDOCARE account.'
         });
 
     } finally {
@@ -223,20 +114,35 @@ export async function hisAuth(req, res, next) {
 }
 
 // --------------------------------------------------
-// 3. ROLE AUTHORIZATION MIDDLEWARE
+// ROLE AUTHORIZATION MIDDLEWARE
 // --------------------------------------------------
 
 export function allowRoles(...allowedRoles) {
-    return (req, res, next) => {
+    const normalizedAllowedRoles = allowedRoles.map(
+        role => String(role).trim().toLowerCase()
+    );
 
+    return (req, res, next) => {
         if (!req.user) {
             return res.status(401).json({
+                authenticated: false,
                 error: 'Authentication required.'
             });
         }
 
-        if (!allowedRoles.includes(req.user.role)) {
+        const userRoles = Array.isArray(req.user.roles)
+            ? req.user.roles.map(
+                role => String(role).trim().toLowerCase()
+            )
+            : [];
+
+        const hasPermission = normalizedAllowedRoles.some(
+            role => userRoles.includes(role)
+        );
+
+        if (!hasPermission) {
             return res.status(403).json({
+                authenticated: false,
                 error: 'You do not have permission to perform this action.'
             });
         }
