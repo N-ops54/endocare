@@ -47,6 +47,36 @@ function readCookie(name) {
 }
 
 // --------------------------------------------------
+// DETECT ROLE FROM HIS EMPLOYEE ID PREFIX
+// Case-insensitive, variable ID length:
+//   mc / MC -> doctor
+//   e  / E  -> technician
+//   af / AF -> administrator
+// --------------------------------------------------
+
+export function getRoleFromEmployeeId(employeeId) {
+    const normalized = String(employeeId || '').trim().toLowerCase();
+
+    if (!normalized) {
+        return null;
+    }
+
+    if (/^mc\d+$/.test(normalized)) {
+        return 'doctor';
+    }
+
+    if (/^af\d+$/.test(normalized)) {
+        return 'administrator';
+    }
+
+    if (/^e\d+$/.test(normalized)) {
+        return 'technician';
+    }
+
+    return null;
+}
+
+// --------------------------------------------------
 // GET CURRENT HIS EMPLOYEE ID
 // --------------------------------------------------
 

@@ -3,7 +3,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, ArrowLeft, Check, ChevronDown, Clock, FileImage, FilePlus2, FileText, Mic, MicOff, Printer, RefreshCw, Save, Search, Stethoscope, Upload, UserRound, Wifi, WifiOff } from 'lucide-react';
 import {
     hisFetch,
-    getCurrentEmployeeId
+    getCurrentEmployeeId,
+    getRoleFromEmployeeId
 } from './utils/hisAuth.js';
 const STORE = 'endocare_reports_v2';
 
@@ -277,6 +278,18 @@ export default function App() {
                 if (!cancelled) {
                     setAuthError(
                         'HIS login not detected. Please open ENDOCARE through HIS.'
+                    );
+                    setAuthLoading(false);
+                }
+                return;
+            }
+
+            const roleFromId = getRoleFromEmployeeId(employeeId);
+
+            if (!roleFromId) {
+                if (!cancelled) {
+                    setAuthError(
+                        'Your HIS employee ID does not have an authorized ENDOCARE role.'
                     );
                     setAuthLoading(false);
                 }

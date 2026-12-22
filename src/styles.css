@@ -1238,7 +1238,9 @@ th:first-child {
         display: block !important;
         margin: 0 !important;
         padding: 0 !important;
-        width: 100% !important
+        width: 100% !important;
+        height: auto !important;
+        overflow: visible !important
     }
 
     .paper {
@@ -1384,6 +1386,8 @@ textarea {
     border-right: 1px solid var(--line);
     box-shadow: 5px 0 24px #313b6310;
     padding: 25px 16px;
+    overflow-y: auto;
+    overflow-x: hidden;
 }
 
 .brand {
@@ -1467,6 +1471,9 @@ textarea {
     margin-left: 252px;
     width: calc(100% - 252px);
     padding: 0 38px 48px;
+    height: 100vh;
+    overflow-y: auto;
+    overflow-x: hidden;
 }
 
 .topbar {
