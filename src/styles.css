@@ -1227,7 +1227,8 @@ th:first-child {
     .editor-toolbar,
     .form-column,
     .preview-head,
-    .preview-note {
+    .preview-note,
+    .fixed-hscroll {
         display: none !important
     }
 
@@ -1470,10 +1471,29 @@ textarea {
 .main {
     margin-left: 252px;
     width: calc(100% - 252px);
-    padding: 0 38px 48px;
+    padding: 0 38px 64px;
     height: 100vh;
     overflow-y: auto;
     overflow-x: hidden;
+}
+
+.fixed-hscroll {
+    position: fixed;
+    left: 252px;
+    right: 0;
+    bottom: 0;
+    height: 16px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    background: #ffffffeb;
+    border-top: 1px solid var(--line);
+    z-index: 20;
+}
+
+@media (max-width: 900px) {
+    .fixed-hscroll {
+        left: 0;
+    }
 }
 
 .topbar {

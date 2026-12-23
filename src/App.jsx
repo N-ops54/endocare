@@ -124,6 +124,19 @@ export default function App() {
     const [refreshing, setRefreshing] = useState(false);
     const [reviewMode, setReviewMode] = useState(false);
     const [listening, setListening] = useState(false);
+    // Role-based screen route ('doctors' | 'technician')
+    const [screen, setScreen] = useState(() => {
+        if (typeof window === 'undefined') return 'doctors';
+        return /\/technician\/?$/i.test(window.location.pathname) ? 'technician' : 'doctors';
+    });
+    // Admin/Dev rollback state
+    const [rollbackOpen, setRollbackOpen] = useState(false);
+    const [rollbackReason, setRollbackReason] = useState('');
+    const [rollingBack, setRollingBack] = useState(false);
+    // Synchronized fixed bottom horizontal scrollbar state
+    const tableWrapRef = useRef(null);
+    const fixedHScrollRef = useRef(null);
+    const [hScrollWidth, setHScrollWidth] = useState(0);
     // HIS Authentication state
     const [currentUser, setCurrentUser] = useState(null);
     const [authLoading, setAuthLoading] = useState(true);
@@ -142,6 +155,8 @@ export default function App() {
     );
 
     const isDoctor = userRoles.includes('doctor');
+    const isAdmin = userRoles.includes('administrator');
+    const canFinalize = isDoctor && screen === 'doctors';
 
     // --------------------------------------------------
     // 1. LOAD ORDERS FROM METAFLO / DEMO API
@@ -274,26 +289,21 @@ export default function App() {
 
             const employeeId = getCurrentEmployeeId();
 
-            if (!employeeId) {
-                if (!cancelled) {
-                    setAuthError(
-                        'HIS login not detected. Please open ENDOCARE through HIS.'
-                    );
-                    setAuthLoading(false);
-                }
-                return;
-            }
+            // If a readable cookie exists, validate its prefix early.
+            // If no readable cookie exists, still call /api/auth/me so an
+            // HttpOnly HIS session cookie can be verified server-side.
+            if (employeeId) {
+                const roleFromId = getRoleFromEmployeeId(employeeId);
 
-            const roleFromId = getRoleFromEmployeeId(employeeId);
-
-            if (!roleFromId) {
-                if (!cancelled) {
-                    setAuthError(
-                        'Your HIS employee ID does not have an authorized ENDOCARE role.'
-                    );
-                    setAuthLoading(false);
+                if (!roleFromId) {
+                    if (!cancelled) {
+                        setAuthError(
+                            'Your HIS employee ID does not have an authorized ENDOCARE role.'
+                        );
+                        setAuthLoading(false);
+                    }
+                    return;
                 }
-                return;
             }
 
             try {
@@ -316,6 +326,32 @@ export default function App() {
                     ...data.user,
                     roles: normalizedRoles
                 });
+
+                // Redirect to role-based screen (/endocare/doctors or /endocare/technician)
+                const hasDoctor = normalizedRoles.includes('doctor');
+                const hasAdmin = normalizedRoles.includes('administrator');
+                const hasTech = normalizedRoles.includes('technician');
+
+                const currentPath = window.location.pathname;
+                const onTechRoute = /\/technician\/?$/i.test(currentPath);
+                const onDoctorsRoute = /\/doctors\/?$/i.test(currentPath);
+
+                let targetScreen = 'doctors';
+                if (!hasDoctor && !hasAdmin && hasTech) {
+                    targetScreen = 'technician';
+                } else if (onTechRoute) {
+                    targetScreen = 'technician';
+                } else if (onDoctorsRoute) {
+                    targetScreen = 'doctors';
+                } else {
+                    targetScreen = hasDoctor || hasAdmin ? 'doctors' : 'technician';
+                }
+
+                setScreen(targetScreen);
+                const targetPath = `${API_BASE}/${targetScreen}`;
+                if (currentPath !== targetPath) {
+                    window.history.replaceState({}, '', targetPath);
+                }
 
                 // Load protected data only after backend authentication succeeds.
                 await Promise.all([
@@ -392,7 +428,7 @@ export default function App() {
                 order.orderId ?? order.order_id ?? ''
             );
 
-            const activeOrder = {
+            let activeOrder = {
                 ...order,
                 orderId,
                 patientId: order.patientId ?? order.patient_id ?? '',
@@ -408,6 +444,24 @@ export default function App() {
                     : 'Upper GI Endoscopy',
                 department: order.department ?? order.department_name ?? 'Gastroenterology and Hepatology'
             };
+
+            // Hydrate patient gender from MetaFLO patient GET API if missing
+            if (!String(activeOrder.gender || '').trim() && activeOrder.patientId) {
+                try {
+                    const patientRes = await hisFetch(
+                        `${API_BASE}/api/patients/${encodeURIComponent(activeOrder.patientId)}`
+                    );
+                    if (patientRes.ok) {
+                        const patientData = await patientRes.json();
+                        const fetchedGender = patientData?.patient?.gender || '';
+                        if (fetchedGender) {
+                            activeOrder = { ...activeOrder, gender: fetchedGender };
+                        }
+                    }
+                } catch (patientError) {
+                    console.warn('Unable to fetch patient gender from MetaFLO:', patientError);
+                }
+            }
 
             const allSaved = JSON.parse(
                 localStorage.getItem(STORE) || '{}'
@@ -932,8 +986,8 @@ export default function App() {
     };
 
     const finalize = async () => {
-        if (!isDoctor) {
-            setNotice('Only users with the doctor role can finalize reports.');
+        if (!canFinalize) {
+            setNotice('Only doctors on the Doctors screen can finalize reports.');
             return;
         }
 
@@ -975,6 +1029,94 @@ export default function App() {
                 : 'Report finalized on this device; PostgreSQL sync failed.'
         );
     };
+
+    // --------------------------------------------------
+    // 14b. ADMIN / DEV ROLLBACK FINALIZED REPORT
+    // --------------------------------------------------
+
+    const rollbackReport = async () => {
+        if (!isAdmin || !report?._dbReportId) return;
+
+        const reason = rollbackReason.trim();
+        if (!reason) {
+            setNotice('Please enter a rollback reason before reopening this report.');
+            return;
+        }
+
+        setRollingBack(true);
+        try {
+            const response = await hisFetch(
+                `${API_BASE}/api/reports/${encodeURIComponent(report._dbReportId)}/rollback`,
+                {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ reason })
+                }
+            );
+
+            const data = await response.json();
+
+            if (!response.ok) {
+                throw new Error(data.error || 'Unable to roll back finalized report.');
+            }
+
+            const reopened = {
+                ...report,
+                ...(data.report || {}),
+                status: 'draft',
+                finalized: false
+            };
+
+            setReport(reopened);
+            setReviewMode(false);
+            setRollbackOpen(false);
+            setRollbackReason('');
+
+            try {
+                const all = {
+                    ...JSON.parse(localStorage.getItem(STORE) || '{}'),
+                    [reopened.orderId]: reopened
+                };
+                localStorage.setItem(STORE, JSON.stringify(all));
+                setSaved(all);
+            } catch {
+                // ignore storage errors
+            }
+
+            setNotice('Report rolled back to draft. Original finalized version preserved in audit history.');
+        } catch (error) {
+            console.error('Rollback failed:', error);
+            setNotice(error.message || 'Rollback failed.');
+        } finally {
+            setRollingBack(false);
+        }
+    };
+
+    // Synchronize fixed bottom horizontal scrollbar with Orders table
+    useEffect(() => {
+        if (view !== 'orders') {
+            setHScrollWidth(0);
+            return;
+        }
+
+        const wrap = tableWrapRef.current;
+        if (!wrap) return;
+
+        const measure = () => {
+            const hasOverflow = wrap.scrollWidth > wrap.clientWidth + 1;
+            setHScrollWidth(hasOverflow ? wrap.scrollWidth : 0);
+        };
+
+        measure();
+        const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+        ro?.observe(wrap);
+        window.addEventListener('resize', measure);
+
+        return () => {
+            ro?.disconnect();
+            window.removeEventListener('resize', measure);
+        };
+    }, [view, filtered.length, orders.length]);
 
     // --------------------------------------------------
     // 15. PRINT
@@ -1280,7 +1422,15 @@ export default function App() {
                         </div>
                     </div>
 
-                    <div className="table-wrap">
+                    <div
+                        className="table-wrap"
+                        ref={tableWrapRef}
+                        onScroll={(e) => {
+                            if (fixedHScrollRef.current && fixedHScrollRef.current.scrollLeft !== e.currentTarget.scrollLeft) {
+                                fixedHScrollRef.current.scrollLeft = e.currentTarget.scrollLeft;
+                            }
+                        }}
+                    >
                         <table>
                             <thead>
                                 <tr>
@@ -1399,6 +1549,21 @@ export default function App() {
                         </span>
                     </div>
                 </div>
+
+                {hScrollWidth > 0 && (
+                    <div
+                        className="fixed-hscroll"
+                        ref={fixedHScrollRef}
+                        aria-label="Horizontal scroll"
+                        onScroll={(e) => {
+                            if (tableWrapRef.current && tableWrapRef.current.scrollLeft !== e.currentTarget.scrollLeft) {
+                                tableWrapRef.current.scrollLeft = e.currentTarget.scrollLeft;
+                            }
+                        }}
+                    >
+                        <div style={{ width: `${hScrollWidth}px`, height: '1px' }} />
+                    </div>
+                )}
             </>}
 
             {view === 'history' &&
@@ -1532,7 +1697,7 @@ export default function App() {
                                 Print / Save PDF
                             </button>
 
-                            {reviewMode && isDoctor &&
+                            {reviewMode && canFinalize &&
                                 <button
                                     className="primary-btn approve-btn"
                                     onClick={finalize}
@@ -1542,8 +1707,50 @@ export default function App() {
                                     Finalize
                                 </button>
                             }
+
+                            {isAdmin && report.finalized && report._dbReportId &&
+                                <button
+                                    className="secondary-btn"
+                                    onClick={() => setRollbackOpen(v => !v)}
+                                    disabled={rollingBack}
+                                >
+                                    Rollback (Reopen)
+                                </button>
+                            }
                         </div>
                     </div>
+
+                    {isAdmin && report.finalized && rollbackOpen &&
+                        <div className="review-checklist">
+                            <b>Rollback finalized report (Admin / Dev only)</b>
+                            <p>The original finalized version and audit history will be preserved. A reason is required.</p>
+                            <div style={{ display: 'flex', gap: '8px', marginTop: '8px', flexWrap: 'wrap' }}>
+                                <input
+                                    className="text-field"
+                                    style={{ flex: '1 1 280px', marginBottom: 0 }}
+                                    value={rollbackReason}
+                                    onChange={e => setRollbackReason(e.target.value)}
+                                    placeholder="Enter rollback reason (required)"
+                                />
+                                <button
+                                    className="primary-btn"
+                                    onClick={rollbackReport}
+                                    disabled={rollingBack || !rollbackReason.trim()}
+                                >
+                                    {rollingBack ? 'Rolling back…' : 'Confirm Rollback'}
+                                </button>
+                                <button
+                                    className="secondary-btn"
+                                    onClick={() => {
+                                        setRollbackOpen(false);
+                                        setRollbackReason('');
+                                    }}
+                                >
+                                    Cancel
+                                </button>
+                            </div>
+                        </div>
+                    }
 
                     {reviewMode &&
                         <div className="review-checklist">

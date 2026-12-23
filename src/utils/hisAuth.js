@@ -99,10 +99,10 @@ export function getCurrentEmployeeId() {
 export function getAuthHeaders() {
     const employeeId = getCurrentEmployeeId();
 
+    // Always allow the request to proceed with credentials: 'same-origin'
+    // so an HttpOnly HIS session cookie can still be verified server-side.
     if (!employeeId) {
-        throw new Error(
-            'HIS login not detected. Please open ENDOCARE through HIS.'
-        );
+        return {};
     }
 
     return {

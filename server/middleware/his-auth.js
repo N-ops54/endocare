@@ -33,20 +33,188 @@ export function getRoleFromEmployeeId(employeeId) {
 }
 
 // --------------------------------------------------
+// VERIFY ACTUAL HIS SESSION COOKIE THROUGH HIS SERVICE
+// Returns { employeeId, fullName, source } when verified.
+// --------------------------------------------------
+
+function parseCookieHeader(cookieHeader, name) {
+    if (!cookieHeader) return null;
+
+    for (const part of String(cookieHeader).split(';')) {
+        const index = part.indexOf('=');
+        if (index === -1) continue;
+
+        const key = part.slice(0, index).trim();
+        if (key === name) {
+            try {
+                const value = decodeURIComponent(part.slice(index + 1).trim());
+                return value || null;
+            } catch {
+                return null;
+            }
+        }
+    }
+
+    return null;
+}
+
+async function resolveVerifiedHisIdentity(req) {
+    const verifyUrl = String(process.env.HIS_AUTH_VERIFY_URL || '').trim();
+    const cookieHeader = String(req.headers.cookie || '').trim();
+    const isProduction = process.env.NODE_ENV === 'production';
+
+    // 1. When HIS_AUTH_VERIFY_URL is configured, ALWAYS verify the real
+    //    HIS session cookie server-side and never trust client headers.
+    if (verifyUrl) {
+        if (!cookieHeader) {
+            return {
+                ok: false,
+                status: 401,
+                error: 'HIS session cookie not found. Please log in through HIS.'
+            };
+        }
+
+        let response;
+        try {
+            response = await fetch(verifyUrl, {
+                method: 'GET',
+                headers: {
+                    Accept: 'application/json',
+                    Cookie: cookieHeader
+                },
+                signal: AbortSignal.timeout(8000)
+            });
+        } catch (error) {
+            console.error('HIS session verification request failed:', error.message);
+            return {
+                ok: false,
+                status: 502,
+                error: 'Unable to reach the HIS authentication service.'
+            };
+        }
+
+        if (!response.ok) {
+            return {
+                ok: false,
+                status: 401,
+                error: 'Your HIS session is invalid or expired. Please log in through HIS again.'
+            };
+        }
+
+        let payload = {};
+        try {
+            payload = await response.json();
+        } catch {
+            return {
+                ok: false,
+                status: 502,
+                error: 'HIS authentication service returned an invalid response.'
+            };
+        }
+
+        const msg = payload?.message;
+        const dataObj = payload?.data || (msg && typeof msg === 'object' ? msg : null);
+
+        let employeeId = '';
+        let fullName = '';
+
+        if (typeof msg === 'string' && msg.trim()) {
+            employeeId = msg.trim();
+        } else if (dataObj) {
+            employeeId = String(
+                dataObj.employee_id ??
+                dataObj.employeeId ??
+                dataObj.user_id ??
+                dataObj.username ??
+                dataObj.name ??
+                ''
+            ).trim();
+            fullName = String(
+                dataObj.full_name ??
+                dataObj.fullName ??
+                dataObj.employee_name ??
+                ''
+            ).trim();
+        } else if (typeof payload?.employee_id === 'string') {
+            employeeId = payload.employee_id.trim();
+            fullName = String(payload?.full_name || '').trim();
+        }
+
+        // Ignore Frappe Guest session
+        if (!employeeId || employeeId.toLowerCase() === 'guest') {
+            return {
+                ok: false,
+                status: 401,
+                error: 'No active HIS login session detected. Please log in through HIS.'
+            };
+        }
+
+        // If HIS returns an email like mc00166@domain, extract the employee ID prefix
+        const cleanedId = employeeId.includes('@')
+            ? employeeId.split('@')[0].trim()
+            : employeeId;
+
+        return {
+            ok: true,
+            employeeId: cleanedId,
+            fullName: fullName || cleanedId,
+            source: 'his-session'
+        };
+    }
+
+    // 2. Cookie-based fallback when HIS_AUTH_VERIFY_URL is not configured
+    const cookieEmployeeId =
+        parseCookieHeader(cookieHeader, 'AHISUserName') ||
+        parseCookieHeader(cookieHeader, 'report_user');
+
+    if (cookieEmployeeId) {
+        return {
+            ok: true,
+            employeeId: cookieEmployeeId.trim(),
+            fullName: cookieEmployeeId.trim(),
+            source: 'his-cookie'
+        };
+    }
+
+    // 3. Development-only header fallback for automated testing / Vite proxy
+    if (!isProduction) {
+        const headerEmployeeId = String(
+            req.headers['x-his-employee-id'] || ''
+        ).trim();
+
+        if (headerEmployeeId) {
+            return {
+                ok: true,
+                employeeId: headerEmployeeId,
+                fullName: headerEmployeeId,
+                source: 'dev-header'
+            };
+        }
+    }
+
+    return {
+        ok: false,
+        status: 401,
+        error: 'HIS login not detected. Please open ENDOCARE through HIS.'
+    };
+}
+
+// --------------------------------------------------
 // HIS AUTHENTICATION MIDDLEWARE
 // --------------------------------------------------
 
 export async function hisAuth(req, res, next) {
-    const employeeId = String(
-        req.headers['x-his-employee-id'] || ''
-    ).trim();
+    const identity = await resolveVerifiedHisIdentity(req);
 
-    if (!employeeId) {
-        return res.status(401).json({
+    if (!identity.ok) {
+        return res.status(identity.status || 401).json({
             authenticated: false,
-            error: 'HIS login not detected. Please open ENDOCARE through HIS.'
+            error: identity.error
         });
     }
+
+    const employeeId = identity.employeeId;
+    const verifiedFullName = identity.fullName || employeeId;
 
     const mappedRole = getRoleFromEmployeeId(employeeId);
 
@@ -113,7 +281,7 @@ export async function hisAuth(req, res, next) {
                     employee_id,
                     full_name,
                     is_active`,
-                [normalizedEmployeeId, employeeId]
+                [normalizedEmployeeId, verifiedFullName]
             );
 
             user = insertResult.rows[0];
@@ -135,6 +303,27 @@ export async function hisAuth(req, res, next) {
 
                 user = userResult.rows[0];
             }
+        } else if (
+            identity.source === 'his-session' &&
+            verifiedFullName &&
+            verifiedFullName !== normalizedEmployeeId &&
+            user.full_name !== verifiedFullName
+        ) {
+            // Update stored name when HIS provides a verified full name
+            const updatedName = await client.query(
+                `UPDATE users
+                 SET full_name = $2,
+                     updated_at = NOW()
+                 WHERE id = $1
+                 RETURNING
+                    id,
+                    his_user_id,
+                    employee_id,
+                    full_name,
+                    is_active`,
+                [user.id, verifiedFullName]
+            );
+            user = updatedName.rows[0];
         }
 
         if (!user) {

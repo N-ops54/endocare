@@ -7,15 +7,38 @@ dotenv.config();
 const { Pool } = pg;
 
 // --------------------------------------------------
+// ENVIRONMENT-BASED DATABASE SELECTION
+//   NODE_ENV=production  -> DATABASE_URL_PROD (endocare_prod)
+//   NODE_ENV=development -> DATABASE_URL_DEV  (endocare_dev)
+// Falls back to DATABASE_URL for backwards compatibility.
+// --------------------------------------------------
+
+export const ACTIVE_ENV =
+    process.env.NODE_ENV === 'production' ? 'production' : 'development';
+
+function resolveConnectionString() {
+    if (ACTIVE_ENV === 'production') {
+        return process.env.DATABASE_URL_PROD || process.env.DATABASE_URL;
+    }
+
+    return process.env.DATABASE_URL_DEV || process.env.DATABASE_URL;
+}
+
+const connectionString = resolveConnectionString();
+
+// --------------------------------------------------
 // PostgreSQL CONNECTION
 // --------------------------------------------------
 
-if (!process.env.DATABASE_URL) {
-    console.error('DATABASE_URL is missing in .env');
+if (!connectionString) {
+    console.error(
+        `Missing database connection string for ${ACTIVE_ENV}. ` +
+        `Set ${ACTIVE_ENV === 'production' ? 'DATABASE_URL_PROD' : 'DATABASE_URL_DEV'} or DATABASE_URL in .env`
+    );
 }
 
 export const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
+    connectionString,
     ssl: false,
     max: 10,
     idleTimeoutMillis: 30000,

@@ -98,12 +98,21 @@ const configured = () => Boolean(
 // 4. NORMALIZE METAFLO ORDER DATA
 // --------------------------------------------------
 
+const normalizeGender = (value) => {
+    const raw = String(value ?? '').trim();
+    if (!raw) return '';
+    if (/^m(ale)?$/i.test(raw)) return 'Male';
+    if (/^f(emale)?$/i.test(raw)) return 'Female';
+    if (/^o(ther)?$/i.test(raw)) return 'Other';
+    return raw;
+};
+
 const normalizeOrder = (o) => ({
     orderId: o.orderId ?? o.order_id ?? o.name ?? o.id ?? '',
     patientId: o.patientId ?? o.patient_id ?? o.mrd_number ?? o.mrd_no ?? o.mrn ?? '',
     patientName: o.patientName ?? o.patient_name ?? o.patient?.name ?? '',
     age: o.age ?? o.patient_age ?? '',
-    gender: o.gender ?? o.patient_gender ?? '',
+    gender: normalizeGender(o.gender ?? o.patient_gender ?? o.sex ?? o.patient?.gender ?? o.patient?.sex ?? ''),
     department: o.department ?? o.department_name ?? o.dept ?? 'Gastroenterology and Hepatology',
     orderedBy: o.orderedBy ?? o.ordered_by_name ?? o.ordered_by ?? o.referring_doctor ?? o.practitioner_name ?? '',
     orderedById: o.orderedById ?? o.ordered_by_id ?? o.doctor_id ?? '',
@@ -112,6 +121,17 @@ const normalizeOrder = (o) => ({
     status: o.status ?? o.order_status ?? 'Pending',
     indication: o.indication ?? o.reason ?? ''
 });
+
+const normalizePatient = (raw) => {
+    const p = raw && typeof raw === 'object' ? raw : {};
+    return {
+        ...p,
+        patientId: p.patientId ?? p.patient_id ?? p.mrd_number ?? p.mrd_no ?? p.mrn ?? p.name ?? '',
+        patientName: p.patientName ?? p.patient_name ?? p.full_name ?? p.patient?.name ?? '',
+        age: p.age ?? p.patient_age ?? p.patient?.age ?? '',
+        gender: normalizeGender(p.gender ?? p.patient_gender ?? p.sex ?? p.patient?.gender ?? p.patient?.sex ?? '')
+    };
+};
 
 // --------------------------------------------------
 // 5. METAFLO API REQUEST
@@ -245,6 +265,30 @@ app.get('/api/auth/me', (req, res) => {
     });
 });
 
+// Explicit role-based screen permission checks
+app.get('/api/screen/doctors', allowRoles('doctor', 'administrator'), (req, res) => {
+    return res.json({
+        ok: true,
+        screen: 'doctors',
+        canFinalize: Array.isArray(req.user.roles) &&
+            req.user.roles.map(r => String(r).toLowerCase()).includes('doctor'),
+        canRollback: Array.isArray(req.user.roles) &&
+            req.user.roles.map(r => String(r).toLowerCase()).includes('administrator'),
+        user: req.user
+    });
+});
+
+app.get('/api/screen/technician', allowRoles('technician', 'doctor', 'administrator'), (req, res) => {
+    return res.json({
+        ok: true,
+        screen: 'technician',
+        canFinalize: false,
+        canRollback: Array.isArray(req.user.roles) &&
+            req.user.roles.map(r => String(r).toLowerCase()).includes('administrator'),
+        user: req.user
+    });
+});
+
 // --------------------------------------------------
 // 8. FILTER AND SORT ORDERS
 // --------------------------------------------------
@@ -368,7 +412,7 @@ app.get('/api/patients/:id', async (req, res) => {
         return patient
             ? res.json({
                 source: 'demo',
-                patient
+                patient: normalizePatient(patient)
             })
             : res.status(404).json({
                 error: 'Patient not found'
@@ -388,9 +432,11 @@ app.get('/api/patients/:id', async (req, res) => {
             url.pathname + url.search
         );
 
+        const rawPatient = response?.message?.data ?? response?.message ?? response;
+
         return res.json({
             source: 'metaflo',
-            patient: response?.message?.data ?? response?.message ?? response
+            patient: normalizePatient(rawPatient)
         });
 
     } catch (error) {
@@ -606,11 +652,12 @@ async function persistReport(draft, authenticatedUserId = null) {
                      report_content = $5::jsonb,
                      report_status = $6::varchar(20),
                      current_version_number = $7,
+                     updated_by = $8::uuid,
                      updated_at = NOW(),
 
                      finalized_at = CASE
                          WHEN $6::varchar(20) = 'finalized'
-                         THEN COALESCE(finalized_at, NOW())
+                         THEN NOW()
                          ELSE finalized_at
                      END,
 
@@ -649,6 +696,7 @@ async function persistReport(draft, authenticatedUserId = null) {
                         report_status,
                         current_version_number,
                         created_by,
+                        updated_by,
                         reviewed_by,
                         finalized_by,
                         finalized_at
@@ -661,6 +709,7 @@ async function persistReport(draft, authenticatedUserId = null) {
                     $5::jsonb,
                     $6::varchar(20),
                     1,
+                    $7::uuid,
                     $7::uuid,
 
                     NULL,
@@ -762,6 +811,13 @@ app.get('/api/reports', async (req, res) => {
                 report_content,
                 report_status,
                 current_version_number,
+                created_by,
+                updated_by,
+                reviewed_by,
+                finalized_by,
+                reopened_at,
+                reopened_by,
+                last_rollback_reason,
                 created_at,
                 updated_at,
                 finalized_at
@@ -782,6 +838,13 @@ app.get('/api/reports', async (req, res) => {
                         ? 'marked_for_review'
                         : row.report_status,
                 finalized: row.report_status === 'finalized',
+                createdBy: row.created_by,
+                updatedBy: row.updated_by,
+                reviewedBy: row.reviewed_by,
+                finalizedBy: row.finalized_by,
+                reopenedAt: row.reopened_at,
+                reopenedBy: row.reopened_by,
+                lastRollbackReason: row.last_rollback_reason,
                 updatedAt: row.updated_at,
                 databaseVersion: row.current_version_number
             }))
@@ -814,6 +877,13 @@ app.get('/api/reports/order/:orderId', async (req, res) => {
                 report_content,
                 report_status,
                 current_version_number,
+                created_by,
+                updated_by,
+                reviewed_by,
+                finalized_by,
+                reopened_at,
+                reopened_by,
+                last_rollback_reason,
                 updated_at
              FROM reports
              WHERE his_order_id = $1
@@ -843,6 +913,13 @@ app.get('/api/reports/order/:orderId', async (req, res) => {
                         ? 'marked_for_review'
                         : row.report_status,
                 finalized: row.report_status === 'finalized',
+                createdBy: row.created_by,
+                updatedBy: row.updated_by,
+                reviewedBy: row.reviewed_by,
+                finalizedBy: row.finalized_by,
+                reopenedAt: row.reopened_at,
+                reopenedBy: row.reopened_by,
+                lastRollbackReason: row.last_rollback_reason,
                 updatedAt: row.updated_at,
                 databaseVersion: row.current_version_number
             }
@@ -924,6 +1001,281 @@ app.post('/api/reports/draft', async (req, res) => {
     }
 });
 
+
+// --------------------------------------------------
+// 16b. EXPLICIT REVIEWER ACTION
+// Populates reviewed_by only when a reviewer explicitly reviews.
+// --------------------------------------------------
+
+app.post('/api/reports/:reportId/review', allowRoles('reviewer', 'doctor'), async (req, res) => {
+    const { reportId } = req.params;
+    const client = await pool.connect();
+
+    try {
+        await client.query('BEGIN');
+
+        const existingResult = await client.query(
+            `SELECT id, his_order_id, report_status, current_version_number
+             FROM reports
+             WHERE id = $1
+               AND report_status <> 'cancelled'
+             LIMIT 1
+             FOR UPDATE`,
+            [reportId]
+        );
+
+        const existing = existingResult.rows[0];
+
+        if (!existing) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Report not found.' });
+        }
+
+        if (existing.report_status === 'finalized') {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ error: 'Cannot review an already finalized report.' });
+        }
+
+        await client.query(
+            `UPDATE reports
+             SET reviewed_by = $2::uuid,
+                 updated_by = $2::uuid,
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [reportId, req.user.id]
+        );
+
+        await client.query(
+            `INSERT INTO audit_logs (user_id, report_id, action, details)
+             VALUES ($1, $2, 'report_reviewed', $3::jsonb)`,
+            [
+                req.user.id,
+                reportId,
+                JSON.stringify({
+                    hisOrderId: existing.his_order_id,
+                    versionNumber: existing.current_version_number,
+                    reviewerEmployeeId: req.user.employeeId
+                })
+            ]
+        );
+
+        await client.query('COMMIT');
+
+        return res.json({
+            ok: true,
+            id: reportId,
+            reviewedBy: req.user.id
+        });
+
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error('Report review error:', error);
+        return res.status(500).json({ error: 'Unable to record report review.' });
+    } finally {
+        client.release();
+    }
+});
+
+// --------------------------------------------------
+// 16c. ADMIN / DEV-ONLY FINALIZED REPORT ROLLBACK
+// Preserves all finalized versions and audit history.
+// Reopens report to 'draft' so a doctor can edit & re-finalize.
+// --------------------------------------------------
+
+app.post('/api/reports/:reportId/rollback', allowRoles('administrator'), async (req, res) => {
+    const { reportId } = req.params;
+    const reason = String(req.body?.reason || '').trim();
+
+    if (!reason) {
+        return res.status(400).json({
+            error: 'A rollback reason is required to reopen a finalized report.'
+        });
+    }
+
+    const client = await pool.connect();
+
+    try {
+        await client.query('BEGIN');
+
+        const existingResult = await client.query(
+            `SELECT
+                id,
+                his_order_id,
+                patient_id,
+                procedure_type,
+                report_content,
+                report_status,
+                current_version_number,
+                finalized_by,
+                finalized_at
+             FROM reports
+             WHERE id = $1
+               AND report_status <> 'cancelled'
+             LIMIT 1
+             FOR UPDATE`,
+            [reportId]
+        );
+
+        const existing = existingResult.rows[0];
+
+        if (!existing) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Report not found.' });
+        }
+
+        await client.query(
+            'SELECT pg_advisory_xact_lock(hashtext($1))',
+            [String(existing.his_order_id)]
+        );
+
+        if (existing.report_status !== 'finalized') {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+                error: 'Only finalized reports can be rolled back.'
+            });
+        }
+
+        const previousVersion = Number(existing.current_version_number);
+        const newVersion = previousVersion + 1;
+        const reopenedAt = new Date().toISOString();
+
+        const reopenedContent = {
+            ...(existing.report_content || {}),
+            status: 'draft',
+            finalized: false,
+            reopenedFromFinalized: true,
+            lastRollbackReason: reason,
+            lastRollbackAt: reopenedAt,
+            lastRollbackBy: req.user.employeeId,
+            updatedAt: reopenedAt
+        };
+
+        // Preserve finalized_by / finalized_at until a doctor re-finalizes
+        await client.query(
+            `UPDATE reports
+             SET report_content = $2::jsonb,
+                 report_status = 'draft',
+                 current_version_number = $3,
+                 updated_by = $4::uuid,
+                 updated_at = NOW(),
+                 reopened_at = NOW(),
+                 reopened_by = $4::uuid,
+                 last_rollback_reason = $5
+             WHERE id = $1`,
+            [
+                reportId,
+                JSON.stringify(reopenedContent),
+                newVersion,
+                req.user.id,
+                reason
+            ]
+        );
+
+        // Append a new report version so original finalized version is preserved intact
+        await client.query(
+            `INSERT INTO report_versions
+                (report_id, version_number, report_content, changed_by, change_reason)
+             VALUES ($1, $2, $3::jsonb, $4, $5)`,
+            [
+                reportId,
+                newVersion,
+                JSON.stringify(reopenedContent),
+                req.user.id,
+                `Rollback from finalized (v${previousVersion}): ${reason}`
+            ]
+        );
+
+        await client.query(
+            `INSERT INTO audit_logs
+                (user_id, report_id, action, details)
+             VALUES ($1, $2, 'report_rollback', $3::jsonb)`,
+            [
+                req.user.id,
+                reportId,
+                JSON.stringify({
+                    hisOrderId: existing.his_order_id,
+                    previousStatus: 'finalized',
+                    newStatus: 'draft',
+                    previousVersion,
+                    newVersion,
+                    previousFinalizedBy: existing.finalized_by,
+                    previousFinalizedAt: existing.finalized_at,
+                    reason,
+                    rollbackByEmployeeId: req.user.employeeId,
+                    rollbackByRoles: req.user.roles
+                })
+            ]
+        );
+
+        await client.query('COMMIT');
+
+        return res.status(200).json({
+            ok: true,
+            id: reportId,
+            versionNumber: newVersion,
+            reportStatus: 'draft',
+            report: {
+                ...reopenedContent,
+                _dbReportId: reportId,
+                orderId: existing.his_order_id,
+                patientId: existing.patient_id,
+                procedure: existing.procedure_type,
+                reopenedAt,
+                reopenedBy: req.user.id,
+                lastRollbackReason: reason,
+                databaseVersion: newVersion
+            }
+        });
+
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error('Report rollback error:', error);
+        return res.status(error.status || 500).json({
+            error: error.message || 'Unable to roll back finalized report.'
+        });
+    } finally {
+        client.release();
+    }
+});
+
+// --------------------------------------------------
+// 16d. REPORT AUDIT & VERSION HISTORY
+// --------------------------------------------------
+
+app.get('/api/reports/:reportId/audit', async (req, res) => {
+    const { reportId } = req.params;
+    try {
+        const [versions, logs] = await Promise.all([
+            pool.query(
+                `SELECT rv.version_number, rv.change_reason, rv.created_at,
+                        u.employee_id AS changed_by_employee_id, u.full_name AS changed_by_name
+                 FROM report_versions rv
+                 LEFT JOIN users u ON u.id = rv.changed_by
+                 WHERE rv.report_id = $1
+                 ORDER BY rv.version_number DESC`,
+                [reportId]
+            ),
+            pool.query(
+                `SELECT al.action, al.details, al.created_at,
+                        u.employee_id AS actor_employee_id, u.full_name AS actor_name
+                 FROM audit_logs al
+                 LEFT JOIN users u ON u.id = al.user_id
+                 WHERE al.report_id = $1
+                 ORDER BY al.created_at DESC`,
+                [reportId]
+            )
+        ]);
+
+        return res.json({
+            ok: true,
+            versions: versions.rows,
+            auditLogs: logs.rows
+        });
+    } catch (error) {
+        console.error('Report audit retrieval error:', error);
+        return res.status(500).json({ error: 'Unable to retrieve report audit history.' });
+    }
+});
 
 // --------------------------------------------------
 // 17. SERVE BUILT FRONTEND
